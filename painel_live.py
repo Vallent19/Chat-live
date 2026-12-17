@@ -51,7 +51,7 @@ except ImportError:
 logging.getLogger("obsws_python").setLevel(logging.CRITICAL)
 
 # mude este número a cada atualização que quiser publicar (ex.: 1.0.1)
-VERSAO = "1.0.2"
+VERSAO = "1.1.0"
 REPOSITORIO = "Vallent19/Chat-live"
 
 # ------------------------------ CONFIG ------------------------------
@@ -64,6 +64,7 @@ PADRAO = {
     "obs_senha": "",
     "fps_alvo": 60,
     "max_linhas_chat": 500,
+    "fonte_chat": 18,
     # prévia da live (imagem reduzida pedida ao OBS)
     "preview_ativo": True,
     "preview_fps": 2,            # imagens por segundo
@@ -101,6 +102,7 @@ NUMEROS = {
     "obs_porta": (int, 1, 65535),
     "fps_alvo": (float, 1, 1000),
     "max_linhas_chat": (int, 50, 5000),
+    "fonte_chat": (int, 12, 40),
     "preview_fps": (int, 1, 30),
     "preview_largura": (int, 160, 1280),
     "preview_qualidade": (int, 1, 100),
@@ -772,10 +774,18 @@ class Painel(ctk.CTk):
             valor.pack(pady=(0, 6))
             self.cartoes[chave] = valor
 
-        self.lbl_chat = ctk.CTkLabel(esq, text="Chat", anchor="w",
+        barra_chat = ctk.CTkFrame(esq, fg_color="transparent")
+        barra_chat.pack(fill="x", padx=10, pady=(10, 0))
+        # botões primeiro, para continuarem visíveis em janela estreita
+        ctk.CTkButton(barra_chat, text="A+", width=44, font=ctk.CTkFont(size=18, weight="bold"),
+                      command=lambda: self.mudar_fonte(2)).pack(side="right")
+        ctk.CTkButton(barra_chat, text="A−", width=44, font=ctk.CTkFont(size=14, weight="bold"),
+                      command=lambda: self.mudar_fonte(-2)).pack(side="right", padx=(0, 6))
+        self.lbl_chat = ctk.CTkLabel(barra_chat, text="Chat", anchor="w",
                                      font=ctk.CTkFont(size=13, weight="bold"))
-        self.lbl_chat.pack(fill="x", padx=12, pady=(10, 0))
-        self.chat = ctk.CTkTextbox(esq, wrap="word", font=ctk.CTkFont(size=13))
+        self.lbl_chat.pack(side="left", fill="x", expand=True, padx=2)
+        self.fonte_chat = ctk.CTkFont(size=CFG["fonte_chat"])
+        self.chat = ctk.CTkTextbox(esq, wrap="word", font=self.fonte_chat)
         self.chat.pack(fill="both", expand=True, padx=10, pady=(2, 6))
         self.chat.tag_config("pergunta", foreground=COR_AVISO)
         self.chat.configure(state="disabled")
@@ -1018,6 +1028,15 @@ class Painel(ctk.CTk):
 
         plat = str(CFG["plataforma"]).lower()
         self.lbl_chat.configure(text=f"Chat ({plat}: {e['chat_status']})")
+
+    def mudar_fonte(self, passo):
+        CFG["fonte_chat"] = max(12, min(40, CFG["fonte_chat"] + passo))
+        self.fonte_chat.configure(size=CFG["fonte_chat"])
+        self.chat.see("end")
+        try:
+            salvar_config()
+        except OSError:
+            pass  # pasta sem permissão: vale só até fechar
 
     def drenar_chat(self):
         try:
