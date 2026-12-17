@@ -51,7 +51,7 @@ except ImportError:
 logging.getLogger("obsws_python").setLevel(logging.CRITICAL)
 
 # mude este número a cada atualização que quiser publicar (ex.: 1.0.1)
-VERSAO = "1.0.1"
+VERSAO = "1.0.2"
 REPOSITORIO = "Vallent19/Chat-live"
 
 # ------------------------------ CONFIG ------------------------------
