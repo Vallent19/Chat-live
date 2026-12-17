@@ -51,7 +51,7 @@ except ImportError:
 logging.getLogger("obsws_python").setLevel(logging.CRITICAL)
 
 # mude este número a cada atualização que quiser publicar (ex.: 1.0.1)
-VERSAO = "1.1.3"
+VERSAO = "1.2.0"
 REPOSITORIO = "Vallent19/Chat-live"
 
 # ------------------------------ CONFIG ------------------------------
@@ -686,6 +686,13 @@ def procurar_atualizacao():
         pass
 
 
+def vigiar_atualizacao():
+    """Procura ao abrir e depois a cada 30 minutos."""
+    while not parar.is_set():
+        procurar_atualizacao()
+        parar.wait(1800)
+
+
 def baixar_atualizacao(info):
     """Baixa o novo .exe, confere o arquivo e troca pelo atual."""
     atual = sys.executable
@@ -728,10 +735,61 @@ def limpar_versao_antiga():
 
 
 # ------------------------------ INTERFACE ------------------------------
+# tema de Natal
+VERMELHO, VERMELHO_ESC = "#b3202a", "#861820"
+VERDE, DOURADO = "#1e7a46", "#f2c14e"
+FUNDO, PAINEL_VERDE, CAIXA = "#0f2418", "#17382a", "#0a1a11"
+
+
+def aplicar_tema_natal():
+    cores = {
+        "CTk": {"fg_color": FUNDO},
+        "CTkToplevel": {"fg_color": FUNDO},
+        "CTkFrame": {"fg_color": PAINEL_VERDE, "top_fg_color": PAINEL_VERDE},
+        "CTkButton": {"fg_color": VERMELHO, "hover_color": VERMELHO_ESC, "text_color": "#ffffff"},
+        "CTkSwitch": {"progress_color": VERMELHO},
+        "CTkCheckBox": {"fg_color": VERMELHO, "hover_color": VERMELHO_ESC},
+        "CTkEntry": {"fg_color": CAIXA, "border_color": VERDE},
+        "CTkTextbox": {"fg_color": CAIXA},
+        "CTkSegmentedButton": {"selected_color": VERMELHO, "selected_hover_color": VERMELHO_ESC},
+        "CTkOptionMenu": {"fg_color": VERDE, "button_color": VERMELHO, "button_hover_color": VERMELHO_ESC},
+    }
+    for widget, valores in cores.items():
+        for chave, cor in valores.items():
+            ctk.ThemeManager.theme[widget][chave] = [cor, cor]
+
+
+class EnfeiteNatal(ctk.CTkCanvas):
+    """Faixa com pisca-pisca no alto do painel."""
+    CORES = ("#ff4d4d", "#f2c14e", "#4dd2ff", "#5dff7a")
+
+    def __init__(self, pai):
+        super().__init__(pai, height=42, width=10, bg=FUNDO, highlightthickness=0)
+        self.passo = 0
+        self.bind("<Configure>", lambda e: self.desenhar())
+        self.piscar()
+
+    def desenhar(self):
+        self.delete("all")
+        larg = self.winfo_width()
+        for i, x in enumerate(range(12, larg, 28)):
+            self.create_line(x - 28, 4, x, 8, fill=VERDE, width=2)
+            cor = self.CORES[(i + self.passo) % len(self.CORES)]
+            self.create_oval(x - 4, 7, x + 4, 17, fill=cor, outline="")
+        self.create_text(larg // 2, 30, text="❄  Boas Festas  ❄", fill=DOURADO,
+                         font=("Segoe UI", 13, "bold"))
+
+    def piscar(self):
+        self.passo += 1
+        self.desenhar()
+        self.after(700, self.piscar)
+
+
 class Painel(ctk.CTk):
     def __init__(self):
-        super().__init__()
         ctk.set_appearance_mode("dark")
+        aplicar_tema_natal()
+        super().__init__()
         self.title(f"Painel da Live {VERSAO}")
         self.janela_cfg = None
         self._ultimo_n = 0
@@ -744,7 +802,16 @@ class Painel(ctk.CTk):
         self.esq.pack(side="left", fill="both", expand=True)
         esq = self.esq
 
+        EnfeiteNatal(esq).pack(fill="x", padx=10, pady=(6, 0))
+
+        # balão de atualização: só aparece quando existe versão nova
+        self.balao = ctk.CTkButton(
+            esq, height=46, corner_radius=22, fg_color=DOURADO, hover_color="#ffd978",
+            text_color="#3a1500", text_color_disabled="#3a1500",
+            font=ctk.CTkFont(size=15, weight="bold"), command=self.atualizar_agora)
+
         topo = ctk.CTkFrame(esq, fg_color="transparent")
+        self.topo = topo
         topo.pack(fill="x", padx=10, pady=(10, 4))
         self.lbl_geral = ctk.CTkLabel(
             topo, text="OFFLINE", font=ctk.CTkFont(size=22, weight="bold"),
@@ -828,15 +895,16 @@ class Painel(ctk.CTk):
     # -- atualização
     def verificar_atualizacao(self):
         info = atualizacao["nova"]
-        if info is None:
-            self.after(1000, self.verificar_atualizacao)
-            return
-        if messagebox.askyesno(
-                "Atualização disponível",
-                f"Existe uma nova versão ({info['versao']}).\nAtualizar agora?"):
-            self.title("Painel da Live - baixando atualização...")
-            threading.Thread(target=baixar_atualizacao, args=(info,), daemon=True).start()
-            self.after(500, self.acompanhar_atualizacao)
+        if info is not None and not self.balao.winfo_manager():
+            self.balao.configure(text=f"🎁 Nova versão {info['versao']}! Clique para atualizar")
+            self.balao.pack(fill="x", padx=10, pady=(6, 0), before=self.topo)
+        self.after(1000, self.verificar_atualizacao)
+
+    def atualizar_agora(self):
+        self.balao.configure(text="Baixando atualização, aguarde...", state="disabled")
+        atualizacao["status"] = ""
+        threading.Thread(target=baixar_atualizacao, args=(atualizacao["nova"],), daemon=True).start()
+        self.after(500, self.acompanhar_atualizacao)
 
     def acompanhar_atualizacao(self):
         if atualizacao["pronta"]:
@@ -848,8 +916,8 @@ class Painel(ctk.CTk):
                 messagebox.showinfo("Atualizado", "Abra o programa novamente.")
             self.destroy()
         elif atualizacao["status"]:
-            self.title(f"Painel da Live {VERSAO}")
             messagebox.showerror("Não foi possível atualizar", atualizacao["status"])
+            self.balao.configure(text="🎁 Tentar atualizar de novo", state="normal")
         else:
             self.after(500, self.acompanhar_atualizacao)
 
@@ -1076,7 +1144,7 @@ def main():
     app = Painel()
     if getattr(sys, "frozen", False):  # só o .exe se atualiza sozinho
         threading.Thread(target=limpar_versao_antiga, daemon=True).start()
-        threading.Thread(target=procurar_atualizacao, daemon=True).start()
+        threading.Thread(target=vigiar_atualizacao, daemon=True).start()
         app.after(1000, app.verificar_atualizacao)
     try:
         app.mainloop()
