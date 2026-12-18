@@ -1,9 +1,10 @@
 """
 Painel leve para monitorar a própria live: saúde do OBS + chat ao vivo
 + prévia reduzida da live ao lado (sem precisar deixar o OBS aberto na tela).
+Interface em PySide6 (Qt), com tema neon roxo e animações.
 
 Instalação:
-    pip install customtkinter obsws-python pillow
+    pip install PySide6 obsws-python websocket-client
     pip install pytchat        # só se for usar YouTube
 
 No OBS: Ferramentas > Configurações do Servidor WebSocket
@@ -15,7 +16,7 @@ As opções ficam salvas no arquivo config.json (mesma pasta do programa).
 
 import base64
 import hashlib
-import io
+import html
 import json
 import logging
 import os
@@ -28,9 +29,15 @@ import threading
 import time
 import urllib.request
 from collections import deque
-from tkinter import messagebox
 
-import customtkinter as ctk
+from PySide6.QtCore import (QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer,
+                            QVariantAnimation, Signal)
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter,
+                           QPainterPath, QPen)
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QDialog, QFrame,
+                               QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QTextEdit,
+                               QVBoxLayout, QWidget)
 
 try:
     import obsws_python as obs
@@ -42,16 +49,11 @@ try:
 except ImportError:
     websocket = None
 
-try:
-    from PIL import Image
-except ImportError:
-    Image = None
-
 # a biblioteca do OBS imprime erros enormes a cada tentativa de conexão: silencia
 logging.getLogger("obsws_python").setLevel(logging.CRITICAL)
 
 # mude este número a cada atualização que quiser publicar (ex.: 1.0.1)
-VERSAO = "1.2.1-correcao"
+VERSAO = "2.0.0"
 REPOSITORIO = "Vallent19/Chat-live"
 
 # ------------------------------ CONFIG ------------------------------
@@ -322,8 +324,6 @@ def thread_previa():
             continue
         deu_erro = False
         try:
-            if Image is None:
-                raise RuntimeError("Instale: pip install pillow")
             if obs is None:
                 raise RuntimeError("Instale: pip install obsws-python")
 
@@ -346,8 +346,9 @@ def thread_previa():
             shot = cliente.get_source_screenshot(cena, "jpg", larg, alt, qual)
 
             bruto = base64.b64decode(shot.image_data.split(",", 1)[1])
-            img = Image.open(io.BytesIO(bruto))
-            img.load()
+            img = QImage.fromData(bruto)
+            if img.isNull():
+                raise RuntimeError("imagem inválida recebida do OBS")
             previa.update(img=img, n=previa["n"] + 1, cena=cena, erro="", t=time.time())
         except Exception as e:
             deu_erro = True
@@ -487,7 +488,7 @@ def iniciar_chat():
         threading.Thread(target=thread_chat_twitch, args=(chat_evt, canal), daemon=True).start()
 
 
-# ------------------------------ CONFIGURAÇÕES (janela) ------------------------------
+
 TAMANHOS = {"Pequeno": 320, "Médio": 480, "Grande": 640}
 
 
@@ -498,161 +499,6 @@ def nome_tamanho(largura):
 def nome_fps(fps):
     return min(("1", "2", "5"), key=lambda k: abs(int(k) - float(fps)))
 
-
-class Configuracoes(ctk.CTkToplevel):
-    def __init__(self, app):
-        super().__init__(app)
-        self.app = app
-        self.title("Configurações")
-        self.geometry("400x760")
-        self.resizable(False, False)
-        self.transient(app)
-        self.after(150, self.focus)
-
-        corpo = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        corpo.pack(fill="both", expand=True, padx=8, pady=(8, 0))
-
-        def titulo(txt):
-            ctk.CTkLabel(corpo, text=txt, anchor="w",
-                         font=ctk.CTkFont(size=14, weight="bold")).pack(fill="x", pady=(12, 2))
-
-        def campo(rotulo, valor, dica=""):
-            ctk.CTkLabel(corpo, text=rotulo, anchor="w").pack(fill="x", pady=(6, 0))
-            e = ctk.CTkEntry(corpo, placeholder_text=dica)
-            e.pack(fill="x")
-            e.insert(0, str(valor))
-            return e
-
-        # --- Chat
-        titulo("Chat")
-        ctk.CTkLabel(corpo, text="Plataforma", anchor="w").pack(fill="x")
-        self.var_plat = ctk.StringVar(value=str(CFG["plataforma"]).lower())
-        ctk.CTkSegmentedButton(corpo, values=["twitch", "youtube"],
-                               variable=self.var_plat).pack(fill="x", pady=(2, 0))
-        self.e_canal = campo("Canal da Twitch (nome ou link)", CFG["twitch_canal"], "ex: meucanal")
-        self.e_yt = campo("Live do YouTube (ID ou link)", CFG["youtube_video_id"], "ex: dQw4w9WgXcQ")
-
-        # --- OBS
-        titulo("OBS (WebSocket)")
-        ajuda = ctk.CTkFrame(corpo, corner_radius=8)
-        ajuda.pack(fill="x", pady=(2, 4))
-        ctk.CTkLabel(
-            ajuda, wraplength=320, justify="left", anchor="w",
-            text="Onde pegar esses dados no OBS:\n\n"
-                 "1. Abra o OBS.\n"
-                 "2. No menu de cima, clique em Ferramentas > "
-                 "Configurações do Servidor WebSocket.\n"
-                 "3. Marque \"Ativar servidor WebSocket\".\n"
-                 "4. Clique em Aplicar.\n"
-                 "5. Clique em \"Mostrar Informações de Conexão\".\n"
-                 "6. Copie a Porta e a Senha para os campos abaixo.\n\n"
-                 "Endereço: deixe localhost se o OBS está neste computador.\n\n"
-                 "FPS: no OBS, vá em Configurações > Vídeo e veja o valor de FPS.",
-        ).pack(fill="x", padx=10, pady=8)
-        self.e_host = campo("Endereço", CFG["obs_host"], "localhost")
-        self.e_porta = campo("Porta", CFG["obs_porta"], "4455")
-        self.e_senha = campo("Senha", CFG["obs_senha"])
-        self.e_senha.configure(show="*")
-        self.var_mostrar = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(corpo, text="Mostrar senha", variable=self.var_mostrar,
-                        command=lambda: self.e_senha.configure(
-                            show="" if self.var_mostrar.get() else "*")
-                        ).pack(anchor="w", pady=(6, 0))
-        self.e_fps = campo("FPS configurado no OBS", CFG["fps_alvo"], "60")
-
-        ctk.CTkButton(corpo, text="Testar conexão com o OBS", command=self.testar,
-                      fg_color="#3a3f47", hover_color="#4a505a").pack(fill="x", pady=(14, 2))
-        self.lbl_teste = ctk.CTkLabel(corpo, text="", wraplength=340, justify="left")
-        self.lbl_teste.pack(fill="x")
-
-        # --- Prévia
-        titulo("Prévia da live (ao lado do painel)")
-        self.var_prev = ctk.BooleanVar(value=bool(CFG["preview_ativo"]))
-        ctk.CTkCheckBox(corpo, text="Mostrar prévia", variable=self.var_prev).pack(anchor="w", pady=(2, 0))
-        ctk.CTkLabel(corpo, text="Atualizações por segundo", anchor="w").pack(fill="x", pady=(8, 0))
-        self.var_pfps = ctk.StringVar(value=nome_fps(CFG["preview_fps"]))
-        ctk.CTkSegmentedButton(corpo, values=["1", "2", "5"],
-                               variable=self.var_pfps).pack(fill="x", pady=(2, 0))
-        ctk.CTkLabel(corpo, text="Tamanho da imagem", anchor="w").pack(fill="x", pady=(8, 0))
-        self.var_ptam = ctk.StringVar(value=nome_tamanho(CFG["preview_largura"]))
-        ctk.CTkSegmentedButton(corpo, values=list(TAMANHOS),
-                               variable=self.var_ptam).pack(fill="x", pady=(2, 0))
-        ctk.CTkLabel(
-            corpo, text_color=COR_NEUTRA, wraplength=340, justify="left", anchor="w",
-            text="Menos atualizações e tamanho menor deixam o OBS mais leve.",
-        ).pack(fill="x", pady=(6, 0))
-
-        # --- Rodapé
-        self.lbl_erro = ctk.CTkLabel(self, text="", text_color=COR_RUIM)
-        self.lbl_erro.pack(pady=(4, 0))
-        rodape = ctk.CTkFrame(self, fg_color="transparent")
-        rodape.pack(fill="x", padx=12, pady=(2, 12))
-        ctk.CTkButton(rodape, text="Cancelar", fg_color="#3a3f47", hover_color="#4a505a",
-                      command=self.destroy).pack(side="left", expand=True, fill="x", padx=(0, 4))
-        ctk.CTkButton(rodape, text="Salvar e aplicar",
-                      command=self.salvar).pack(side="left", expand=True, fill="x", padx=(4, 0))
-
-    def _ler_obs(self):
-        host = self.e_host.get().strip() or "localhost"
-        porta = int(self.e_porta.get().strip() or 4455)
-        return host, porta, self.e_senha.get()
-
-    def testar(self):
-        self.lbl_teste.configure(text="Testando...", text_color=COR_NEUTRA)
-        self.update_idletasks()
-        try:
-            if obs is None:
-                raise RuntimeError("biblioteca obsws-python não instalada")
-            host, porta, senha = self._ler_obs()
-            c = obs.ReqClient(host=host, port=porta, password=senha, timeout=3)
-            versao = getattr(c.get_version(), "obs_version", "?")
-            try:
-                c.disconnect()
-            except Exception:
-                pass
-            self.lbl_teste.configure(text=f"Conectado ao OBS {versao}", text_color=COR_OK)
-        except ValueError:
-            self.lbl_teste.configure(text="A porta precisa ser um número.", text_color=COR_RUIM)
-        except Exception as e:
-            self.lbl_teste.configure(
-                text=f"Não conectou. Confira se o OBS está aberto, o WebSocket ativado, "
-                     f"a porta e a senha. ({str(e)[:60]})",
-                text_color=COR_RUIM,
-            )
-
-    def salvar(self):
-        try:
-            host, porta, senha = self._ler_obs()
-            fps = float(self.e_fps.get().strip().replace(",", ".") or 60)
-        except ValueError:
-            self.lbl_erro.configure(text="Porta e FPS precisam ser números.")
-            return
-        if not 1 <= porta <= 65535:
-            self.lbl_erro.configure(text="Porta inválida (use um número de 1 a 65535).")
-            return
-        if fps <= 0:
-            self.lbl_erro.configure(text="O FPS precisa ser maior que zero.")
-            return
-        CFG.update({
-            "plataforma": self.var_plat.get(),
-            "twitch_canal": limpar_canal_twitch(self.e_canal.get()),
-            "youtube_video_id": limpar_video_youtube(self.e_yt.get()),
-            "obs_host": host,
-            "obs_porta": porta,
-            "obs_senha": senha,
-            "fps_alvo": fps,
-            "preview_ativo": bool(self.var_prev.get()),
-            "preview_fps": int(self.var_pfps.get()),
-            "preview_largura": TAMANHOS[self.var_ptam.get()],
-        })
-        validar_config(CFG)
-        salvou = salvar_config()
-        self.app.aplicar_config()
-        if not salvou:
-            self.lbl_erro.configure(
-                text="Aplicado, mas não deu para gravar o config.json. Vale só até fechar.")
-            return
-        self.destroy()
 
 
 # ------------------------------ ATUALIZAÇÃO ------------------------------
@@ -734,177 +580,836 @@ def limpar_versao_antiga():
             time.sleep(1)
 
 
-# ------------------------------ INTERFACE ------------------------------
-# tema de Natal
-VERMELHO, VERMELHO_ESC = "#b3202a", "#861820"
-VERDE, DOURADO = "#1e7a46", "#f2c14e"
-FUNDO, PAINEL_VERDE, CAIXA = "#0f2418", "#17382a", "#0a1a11"
+
+# ------------------------------ INTERFACE (PySide6) ------------------------------
+# tema "Neon Roxo": grafite com bordas roxas luminosas
+FUNDO, CARTAO, CAIXA = "#17171b", "#24242b", "#1a1a1f"
+ROXO, ROXO_ESC, ROXO_CLARO, ROXO_SOMBRA = "#a55bff", "#7a3fd1", "#c58bff", "#3b2766"
+TEXTO, TEXTO_SUAVE = "#ececf4", "#9b9ba8"
+FONTE_UI = '"Segoe UI", "Inter", "Roboto", "Helvetica Neue", sans-serif'
+
+QSS = f"""
+* {{ font-family: {FONTE_UI}; font-size: 13px; color: {TEXTO}; }}
+QMainWindow, QDialog, QMessageBox {{ background: {FUNDO}; }}
+#raiz {{ background: {FUNDO}; }}
+QLabel {{ background: transparent; }}
+QLineEdit {{ background: {CAIXA}; border: 2px solid {ROXO_ESC}; border-radius: 14px;
+            padding: 8px 14px; selection-background-color: {ROXO_ESC}; }}
+QLineEdit:focus {{ border-color: {ROXO_CLARO}; }}
+QTextEdit {{ background: {CAIXA}; border: none; border-radius: 14px; padding: 8px 10px;
+            selection-background-color: {ROXO_ESC}; }}
+QScrollArea {{ background: transparent; border: none; }}
+QScrollBar:vertical {{ background: transparent; width: 12px; margin: 4px 2px; }}
+QScrollBar::handle:vertical {{ background: {ROXO_ESC}; border-radius: 4px; min-height: 30px; }}
+QScrollBar::handle:vertical:hover {{ background: {ROXO}; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+QToolTip {{ background: {CARTAO}; color: {TEXTO}; border: 1px solid {ROXO}; padding: 4px 8px; }}
+QMessageBox QPushButton {{ background: {CARTAO}; border: 2px solid {ROXO}; border-radius: 14px;
+                          padding: 6px 20px; min-width: 70px; }}
+QMessageBox QPushButton:hover {{ background: {ROXO_SOMBRA}; }}
+"""
 
 
-def aplicar_tema_natal():
-    cores = {
-        "CTk": {"fg_color": FUNDO},
-        "CTkToplevel": {"fg_color": FUNDO},
-        "CTkFrame": {"fg_color": PAINEL_VERDE, "top_fg_color": PAINEL_VERDE},
-        "CTkButton": {"fg_color": VERMELHO, "hover_color": VERMELHO_ESC, "text_color": "#ffffff"},
-        "CTkSwitch": {"progress_color": VERMELHO},
-        "CTkCheckBox": {"fg_color": VERMELHO, "hover_color": VERMELHO_ESC},
-        "CTkEntry": {"fg_color": CAIXA, "border_color": VERDE},
-        "CTkTextbox": {"fg_color": CAIXA},
-        "CTkSegmentedButton": {"selected_color": VERMELHO, "selected_hover_color": VERMELHO_ESC},
-        "CTkOptionMenu": {"fg_color": VERDE, "button_color": VERMELHO, "button_hover_color": VERMELHO_ESC},
-    }
-    for widget, valores in cores.items():
-        for chave, cor in valores.items():
-            ctk.ThemeManager.theme[widget][chave] = [cor, cor]
+def qcor(hexa, alfa=255):
+    c = QColor(hexa)
+    c.setAlpha(int(max(0, min(255, alfa))))
+    return c
 
 
-class EnfeiteNatal(ctk.CTkCanvas):
-    """Faixa com pisca-pisca no alto do painel."""
-    CORES = ("#ff4d4d", "#f2c14e", "#4dd2ff", "#5dff7a")
-
-    def __init__(self, pai):
-        super().__init__(pai, height=42, width=10, bg=FUNDO, highlightthickness=0)
-        self.passo = 0
-        self.bind("<Configure>", lambda e: self.desenhar())
-        self.piscar()
-
-    def desenhar(self):
-        self.delete("all")
-        larg = self.winfo_width()
-        for i, x in enumerate(range(12, larg, 28)):
-            self.create_line(x - 28, 4, x, 8, fill=VERDE, width=2)
-            cor = self.CORES[(i + self.passo) % len(self.CORES)]
-            self.create_oval(x - 4, 7, x + 4, 17, fill=cor, outline="")
-        self.create_text(larg // 2, 30, text="❄  Boas Festas  ❄", fill=DOURADO,
-                         font=("Segoe UI", 13, "bold"))
-
-    def piscar(self):
-        self.passo += 1
-        self.desenhar()
-        self.after(700, self.piscar)
+def misturar(a, b, t):
+    ca, cb = QColor(a), QColor(b)
+    t = max(0.0, min(1.0, t))
+    return QColor(
+        round(ca.red() + (cb.red() - ca.red()) * t),
+        round(ca.green() + (cb.green() - ca.green()) * t),
+        round(ca.blue() + (cb.blue() - ca.blue()) * t),
+    )
 
 
-class Painel(ctk.CTk):
+def cor_clara(cor):
+    c = QColor(cor)
+    return 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() > 170
+
+
+def animar(widget, atributo, para, dur=180, curva=QEasingCurve.OutCubic):
+    """Leva um número do widget até o valor desejado, de forma suave."""
+    antiga = getattr(widget, "_anim_" + atributo, None)
+    if antiga is not None:
+        antiga.stop()
+    a = QVariantAnimation(widget)
+    a.setStartValue(float(getattr(widget, atributo)))
+    a.setEndValue(float(para))
+    a.setDuration(dur)
+    a.setEasingCurve(curva)
+
+    def passo(v):
+        setattr(widget, atributo, float(v))
+        widget.update()
+
+    a.valueChanged.connect(passo)
+    setattr(widget, "_anim_" + atributo, a)
+    a.start()
+    return a
+
+
+def rotulo(texto="", tam=13, negrito=False, cor=TEXTO, alinhar=None, quebrar=False):
+    lb = QLabel(texto)
+    lb.setStyleSheet(
+        f"color:{cor}; font-size:{tam}px; font-weight:{'700' if negrito else '400'};")
+    if alinhar is not None:
+        lb.setAlignment(alinhar)
+    lb.setWordWrap(quebrar)
+    return lb
+
+
+def brilho_neon(p, r, raio, forca, cor=ROXO):
+    """Desenha o brilho em volta de um retângulo arredondado."""
+    p.setBrush(Qt.NoBrush)
+    base = 40 + 150 * forca
+    for larg, f in ((10, 0.25), (7, 0.45), (4, 0.8)):
+        p.setPen(QPen(qcor(cor, base * f), larg))
+        p.drawRoundedRect(r, raio, raio)
+
+
+class BotaoNeon(QPushButton):
+    """Botão com brilho ao passar o mouse, 'afundar' e onda ao clicar."""
+
+    def __init__(self, texto="", cheio=False, pulsar=False, altura=40, parent=None):
+        super().__init__(texto, parent)
+        self.cheio, self.pulsar, self.altura = cheio, pulsar, altura
+        self.hover = self.aperto = self.onda = self.pulso = 0.0
+        self.onda_pos = QPointF()
+        self.anel = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setMinimumHeight(altura)
+        self.setAttribute(Qt.WA_Hover, True)
+        self._pulsador = None
+        if pulsar:
+            self._pulsador = QVariantAnimation(self)
+            self._pulsador.setStartValue(0.0)
+            self._pulsador.setKeyValueAt(0.5, 1.0)
+            self._pulsador.setEndValue(0.0)
+            self._pulsador.setDuration(1700)
+            self._pulsador.setLoopCount(-1)
+            self._pulsador.valueChanged.connect(self._passo_pulso)
+
+    def _passo_pulso(self, v):
+        self.pulso = float(v)
+        self.update()
+
+    def focusInEvent(self, e):
+        self.anel = e.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)
+        super().focusInEvent(e)
+
+    def showEvent(self, e):
+        if self._pulsador is not None:
+            self._pulsador.start()
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        if self._pulsador is not None:
+            self._pulsador.stop()
+        super().hideEvent(e)
+
+    def sizeHint(self):
+        return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 48, self.altura)
+
+    def enterEvent(self, e):
+        animar(self, "hover", 1.0)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        animar(self, "hover", 0.0, 240)
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self.isEnabled():
+            self.onda_pos = e.position()
+            self.onda = 0.0
+            animar(self, "onda", 1.0, 520, QEasingCurve.OutQuad)
+            animar(self, "aperto", 1.0, 90)
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        animar(self, "aperto", 0.0, 240, QEasingCurve.OutBack)
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        d = 1.5 * self.aperto
+        r = QRectF(self.rect()).adjusted(5 + d, 5 + d, -5 - d, -5 - d)
+        raio = r.height() / 2
+        ativo = self.isEnabled()
+        cheio = self.cheio or self.isChecked()
+        h = self.hover
+        forca = h + (self.pulso * 0.8 if self.pulsar else 0.0)
+        if cheio:
+            forca = max(forca, 0.3)
+        if not ativo:
+            forca = 0.0
+        brilho_neon(p, r, raio, forca)
+
+        if not ativo:
+            fundo = QBrush(QColor("#2a2a31"))
+        elif cheio:
+            g = QLinearGradient(r.topLeft(), r.bottomRight())
+            g.setColorAt(0, misturar(ROXO, ROXO_CLARO, h * 0.6))
+            g.setColorAt(1, misturar(ROXO_ESC, ROXO, h * 0.6))
+            fundo = QBrush(g)
+        else:
+            fundo = QBrush(misturar(CARTAO, ROXO_SOMBRA, h))
+        p.setBrush(fundo)
+        p.setPen(QPen(QColor("#4a3a6a") if not ativo
+                      else misturar(ROXO_CLARO if cheio else ROXO, ROXO_CLARO, h), 2))
+        p.drawRoundedRect(r, raio, raio)
+
+        if 0.0 < self.onda < 1.0:  # onda do clique
+            p.save()
+            caminho = QPainterPath()
+            caminho.addRoundedRect(r, raio, raio)
+            p.setClipPath(caminho)
+            rad = self.onda * max(r.width(), r.height()) * 1.1
+            p.setPen(Qt.NoPen)
+            p.setBrush(qcor("#ffffff", 75 * (1 - self.onda)))
+            p.drawEllipse(self.onda_pos, rad, rad)
+            p.restore()
+
+        f = QFont(self.font())
+        f.setWeight(QFont.DemiBold)
+        p.setFont(f)
+        p.setPen(qcor("#ffffff" if ativo else "#8d84a3"))
+        txt = QFontMetrics(f).elidedText(self.text(), Qt.ElideRight, int(r.width() - 20))
+        p.drawText(r, Qt.AlignCenter, txt)
+        if self.hasFocus() and self.anel:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(qcor("#ffffff", 150), 1.4, Qt.DashLine))
+            p.drawRoundedRect(r.adjusted(3, 3, -3, -3), raio - 3, raio - 3)
+
+
+class Interruptor(QAbstractButton):
+    """Chave liga/desliga com o botão deslizando."""
+
+    def __init__(self, texto="", ligado=False, parent=None):
+        super().__init__(parent)
+        self.setText(texto)
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.t = 0.0
+        self.anel = False
+        self.definir(ligado)
+        self.toggled.connect(lambda ligado: animar(self, "t", 1.0 if ligado else 0.0, 200))
+
+    def focusInEvent(self, e):
+        self.anel = e.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)
+        super().focusInEvent(e)
+
+    def definir(self, ligado):
+        self.blockSignals(True)
+        self.setChecked(bool(ligado))
+        self.blockSignals(False)
+        self.t = 1.0 if ligado else 0.0
+        self.update()
+
+    def sizeHint(self):
+        return QSize(52 + self.fontMetrics().horizontalAdvance(self.text()) + 6, 30)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        h = self.height()
+        trilho = QRectF(3, (h - 20) / 2, 40, 20)
+        if self.t > 0.01:
+            brilho_neon(p, trilho, 10, 0.2 * self.t)
+        p.setPen(Qt.NoPen)
+        p.setBrush(misturar("#3a3a44", ROXO, self.t))
+        p.drawRoundedRect(trilho, 10, 10)
+        x = trilho.left() + 2 + 20 * self.t
+        p.setBrush(QColor("#f2f2fa"))
+        p.drawEllipse(QRectF(x, trilho.top() + 2, 16, 16))
+        p.setPen(qcor(TEXTO))
+        p.drawText(QRectF(52, 0, self.width() - 52, h), Qt.AlignVCenter | Qt.AlignLeft, self.text())
+        if self.hasFocus() and self.anel:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(qcor("#ffffff", 150), 1.2, Qt.DashLine))
+            p.drawRoundedRect(trilho.adjusted(-2, -2, 2, 2), 12, 12)
+
+
+class Cartao(QFrame):
+    """Quadro arredondado com borda roxa que brilha ao passar o mouse."""
+
+    def __init__(self, raio=18, margens=(18, 14, 18, 14), espaco=6, parent=None):
+        super().__init__(parent)
+        self.raio = raio
+        self.hover = 0.0
+        self.setAttribute(Qt.WA_Hover, True)
+        self.corpo = QVBoxLayout(self)
+        self.corpo.setContentsMargins(*margens)
+        self.corpo.setSpacing(espaco)
+
+    def enterEvent(self, e):
+        animar(self, "hover", 1.0, 220)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        animar(self, "hover", 0.0, 320)
+        super().leaveEvent(e)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(5, 5, -5, -5)
+        brilho_neon(p, r, self.raio, self.hover * 0.8 - 0.1 if self.hover else -0.1)
+        p.setBrush(qcor(CARTAO))
+        p.setPen(QPen(misturar(ROXO, ROXO_CLARO, self.hover), 2))
+        p.drawRoundedRect(r, self.raio, self.raio)
+
+
+class PilulaStatus(QWidget):
+    """Faixa de status: muda de cor com suavidade e pulsa quando está ao vivo."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.texto = "OFFLINE"
+        self.cor_atual = QColor(COR_NEUTRA)
+        self.cor_alvo = QColor(COR_NEUTRA)
+        self.vivo = False
+        self.pulso = 0.0
+        self.setMinimumHeight(54)
+        self._anim_cor = None
+        self._pulsador = QVariantAnimation(self)
+        self._pulsador.setStartValue(0.0)
+        self._pulsador.setKeyValueAt(0.5, 1.0)
+        self._pulsador.setEndValue(0.0)
+        self._pulsador.setDuration(1400)
+        self._pulsador.setLoopCount(-1)
+        self._pulsador.valueChanged.connect(self._passo_pulso)
+
+    def _passo_pulso(self, v):
+        self.pulso = float(v)
+        self.update()
+
+    def definir(self, texto, cor, vivo=False):
+        self.texto = texto
+        novo = QColor(cor)
+        if novo != self.cor_alvo:
+            self.cor_alvo = novo
+            if self._anim_cor is not None:
+                self._anim_cor.stop()
+            a = QVariantAnimation(self)
+            a.setStartValue(self.cor_atual)
+            a.setEndValue(novo)
+            a.setDuration(350)
+            a.valueChanged.connect(self._passo_cor)
+            self._anim_cor = a
+            a.start()
+        if vivo != self.vivo:
+            self.vivo = vivo
+            if vivo:
+                self._pulsador.start()
+            else:
+                self._pulsador.stop()
+                self.pulso = 0.0
+        self.update()
+
+    def _passo_cor(self, c):
+        self.cor_atual = QColor(c)
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(5, 5, -5, -5)
+        raio = r.height() / 2
+        cor = self.cor_atual
+        brilho_neon(p, r, raio, 0.1 + 0.25 * self.pulso, cor.name())
+        g = QLinearGradient(r.topLeft(), r.bottomLeft())
+        g.setColorAt(0, cor.lighter(118))
+        g.setColorAt(1, cor)
+        p.setBrush(QBrush(g))
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(r, raio, raio)
+
+        escuro = cor_clara(cor)
+        f = QFont(self.font())
+        f.setPixelSize(21)
+        f.setWeight(QFont.Bold)
+        p.setFont(f)
+        larg_txt = QFontMetrics(f).horizontalAdvance(self.texto)
+        extra = 22 if self.vivo else 0
+        x0 = r.center().x() - (larg_txt + extra) / 2
+        corx = QColor("#10231a") if escuro else QColor("#ffffff")
+        if self.vivo:
+            p.setPen(Qt.NoPen)
+            p.setBrush(qcor(corx.name(), 110 + 145 * self.pulso))
+            p.drawEllipse(QPointF(x0 + 6, r.center().y()), 6, 6)
+        p.setPen(corx)
+        p.drawText(QRectF(x0 + extra, r.top(), larg_txt + 4, r.height()),
+                   Qt.AlignVCenter | Qt.AlignLeft, self.texto)
+
+
+class LinhaNeon(QWidget):
+    """Linha com brilho roxo que some nas pontas."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(8)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        w, y = self.width(), self.height() / 2
+        g = QLinearGradient(0, 0, w, 0)
+        g.setColorAt(0, qcor(ROXO, 0))
+        g.setColorAt(0.5, qcor(ROXO_CLARO, 255))
+        g.setColorAt(1, qcor(ROXO, 0))
+        p.setPen(QPen(QBrush(g), 6))
+        p.setOpacity(0.18)
+        p.drawLine(0, int(y), w, int(y))
+        p.setOpacity(1.0)
+        p.setPen(QPen(QBrush(g), 2))
+        p.drawLine(0, int(y), w, int(y))
+
+
+class Valor(QLabel):
+    def __init__(self, parent=None):
+        super().__init__("--", parent)
+        self.setAlignment(Qt.AlignCenter)
+        self._cor = None
+        self._aplicar(COR_NEUTRA)
+
+    def _aplicar(self, cor):
+        self._cor = cor
+        self.setStyleSheet(f"color:{cor}; font-size:20px; font-weight:700;")
+
+    def definir(self, texto, cor):
+        cor = TEXTO if cor == "white" else cor
+        if texto != self.text():
+            self.setText(texto)
+        if cor != self._cor:
+            self._aplicar(cor)
+
+
+class Segmentado(QWidget):
+    """Grupo de botões em que só um fica marcado."""
+
+    def __init__(self, opcoes, atual, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.grupo = QButtonGroup(self)
+        self.grupo.setExclusive(True)
+        self.botoes = {}
+        for o in opcoes:
+            b = BotaoNeon(o, altura=38)
+            b.setCheckable(True)
+            b.setChecked(o == atual)
+            self.grupo.addButton(b)
+            lay.addWidget(b)
+            self.botoes[o] = b
+
+    def valor(self):
+        return next((k for k, b in self.botoes.items() if b.isChecked()), None)
+
+
+class Previa(QWidget):
+    """Imagem da live com cantos arredondados."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.img = None
+        self.mensagem = "Aguardando imagem do OBS..."
+
+    def ajustar(self, larg, alt):
+        if (self.width(), self.height()) != (larg, alt):
+            self.setFixedSize(larg, alt)
+
+    def definir(self, img, mensagem=""):
+        self.img = img
+        if mensagem:
+            self.mensagem = mensagem
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        caminho = QPainterPath()
+        caminho.addRoundedRect(QRectF(self.rect()), 12, 12)
+        p.setClipPath(caminho)
+        p.fillRect(self.rect(), QColor(CAIXA))
+        if self.img is not None and not self.img.isNull():
+            p.drawImage(QRectF(self.rect()), self.img)
+        else:
+            p.setPen(qcor(TEXTO_SUAVE))
+            p.drawText(QRectF(self.rect()), Qt.AlignCenter | Qt.TextWordWrap, self.mensagem)
+
+
+def barra_escura(janela):
+    """No Windows, deixa a barra de título escura, combinando com o painel."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        hwnd = int(janela.winId())
+        for attr, valor in ((20, 1), (19, 1), (35, 0x001B1717)):
+            v = ctypes.c_int(valor)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+    except Exception:
+        pass
+
+
+# ------------------------------ CONFIGURAÇÕES (janela) ------------------------------
+class Configuracoes(QDialog):
+    teste_pronto = Signal(str, str)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.setWindowTitle("Configurações")
+        self.setFixedWidth(470)
+        self.resize(470, 780)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.teste_pronto.connect(self._mostrar_teste)
+
+        raiz = QVBoxLayout(self)
+        raiz.setContentsMargins(12, 12, 12, 12)
+        raiz.setSpacing(6)
+        rolagem = QScrollArea()
+        rolagem.setWidgetResizable(True)
+        rolagem.viewport().setAutoFillBackground(False)
+        conteudo = QWidget()
+        conteudo.setObjectName("conteudo")
+        conteudo.setStyleSheet("#conteudo { background: transparent; }")
+        corpo = QVBoxLayout(conteudo)
+        corpo.setContentsMargins(6, 0, 10, 0)
+        corpo.setSpacing(4)
+        rolagem.setWidget(conteudo)
+        conteudo.setAutoFillBackground(False)
+        raiz.addWidget(rolagem, 1)
+
+        def titulo(txt):
+            corpo.addSpacing(10)
+            corpo.addWidget(rotulo(txt.upper(), 12, True, ROXO_CLARO))
+
+        def campo(nome, valor, dica=""):
+            corpo.addWidget(rotulo(nome, 12, False, TEXTO_SUAVE))
+            e = QLineEdit(str(valor))
+            e.setPlaceholderText(dica)
+            corpo.addWidget(e)
+            return e
+
+        # --- Chat
+        titulo("Chat")
+        corpo.addWidget(rotulo("Plataforma", 12, False, TEXTO_SUAVE))
+        self.seg_plat = Segmentado(["twitch", "youtube"], str(CFG["plataforma"]).lower())
+        corpo.addWidget(self.seg_plat)
+        self.e_canal = campo("Canal da Twitch (nome ou link)", CFG["twitch_canal"], "ex: meucanal")
+        self.e_yt = campo("Live do YouTube (ID ou link)", CFG["youtube_video_id"], "ex: dQw4w9WgXcQ")
+
+        # --- OBS
+        titulo("OBS (WebSocket)")
+        ajuda = Cartao(raio=14, margens=(16, 12, 16, 12))
+        ajuda.corpo.addWidget(rotulo(
+            "Onde pegar esses dados no OBS:\n\n"
+            "1. Abra o OBS.\n"
+            "2. No menu de cima, clique em Ferramentas > "
+            "Configurações do Servidor WebSocket.\n"
+            "3. Marque \"Ativar servidor WebSocket\".\n"
+            "4. Clique em Aplicar.\n"
+            "5. Clique em \"Mostrar Informações de Conexão\".\n"
+            "6. Copie a Porta e a Senha para os campos abaixo.\n\n"
+            "Endereço: deixe localhost se o OBS está neste computador.\n\n"
+            "FPS: no OBS, vá em Configurações > Vídeo e veja o valor de FPS.",
+            12, False, TEXTO, quebrar=True))
+        corpo.addWidget(ajuda)
+        self.e_host = campo("Endereço", CFG["obs_host"], "localhost")
+        self.e_porta = campo("Porta", CFG["obs_porta"], "4455")
+        self.e_senha = campo("Senha", CFG["obs_senha"])
+        self.e_senha.setEchoMode(QLineEdit.Password)
+        self.sw_senha = Interruptor("Mostrar senha")
+        self.sw_senha.toggled.connect(lambda v: self.e_senha.setEchoMode(
+            QLineEdit.Normal if v else QLineEdit.Password))
+        corpo.addSpacing(4)
+        corpo.addWidget(self.sw_senha)
+        self.e_fps = campo("FPS configurado no OBS", CFG["fps_alvo"], "60")
+
+        corpo.addSpacing(8)
+        self.bt_testar = BotaoNeon("Testar conexão com o OBS")
+        self.bt_testar.clicked.connect(self.testar)
+        corpo.addWidget(self.bt_testar)
+        self.lbl_teste = rotulo("", 12, False, TEXTO_SUAVE, quebrar=True)
+        corpo.addWidget(self.lbl_teste)
+
+        # --- Prévia
+        titulo("Prévia da live (ao lado do painel)")
+        self.sw_prev = Interruptor("Mostrar prévia", bool(CFG["preview_ativo"]))
+        corpo.addWidget(self.sw_prev)
+        corpo.addWidget(rotulo("Atualizações por segundo", 12, False, TEXTO_SUAVE))
+        self.seg_pfps = Segmentado(["1", "2", "5"], nome_fps(CFG["preview_fps"]))
+        corpo.addWidget(self.seg_pfps)
+        corpo.addWidget(rotulo("Tamanho da imagem", 12, False, TEXTO_SUAVE))
+        self.seg_ptam = Segmentado(list(TAMANHOS), nome_tamanho(CFG["preview_largura"]))
+        corpo.addWidget(self.seg_ptam)
+        corpo.addWidget(rotulo("Menos atualizações e tamanho menor deixam o OBS mais leve.",
+                               12, False, TEXTO_SUAVE, quebrar=True))
+        corpo.addStretch(1)
+
+        # --- Rodapé
+        self.lbl_erro = rotulo("", 12, False, COR_RUIM, Qt.AlignCenter, True)
+        raiz.addWidget(self.lbl_erro)
+        rodape = QHBoxLayout()
+        rodape.setSpacing(8)
+        bt_cancelar = BotaoNeon("Cancelar")
+        bt_cancelar.clicked.connect(self.close)
+        bt_salvar = BotaoNeon("Salvar e aplicar", cheio=True)
+        bt_salvar.clicked.connect(self.salvar)
+        rodape.addWidget(bt_cancelar)
+        rodape.addWidget(bt_salvar)
+        raiz.addLayout(rodape)
+
+    def _ler_obs(self):
+        host = self.e_host.text().strip() or "localhost"
+        porta = int(self.e_porta.text().strip() or 4455)
+        return host, porta, self.e_senha.text()
+
+    def testar(self):
+        try:
+            dados = self._ler_obs()
+        except ValueError:
+            self._mostrar_teste("erro", "A porta precisa ser um número.")
+            return
+        self.lbl_teste.setStyleSheet(f"color:{TEXTO_SUAVE}; font-size:12px;")
+        self.lbl_teste.setText("Testando...")
+        threading.Thread(target=self._testar_fundo, args=dados, daemon=True).start()
+
+    def _testar_fundo(self, host, porta, senha):
+        try:
+            if obs is None:
+                raise RuntimeError("biblioteca obsws-python não instalada")
+            c = obs.ReqClient(host=host, port=porta, password=senha, timeout=3)
+            versao = getattr(c.get_version(), "obs_version", "?")
+            try:
+                c.disconnect()
+            except Exception:
+                pass
+            resposta = ("ok", f"Conectado ao OBS {versao}")
+        except Exception as e:
+            resposta = ("erro", "Não conectou. Confira se o OBS está aberto, o WebSocket "
+                                f"ativado, a porta e a senha. ({str(e)[:60]})")
+        try:
+            self.teste_pronto.emit(*resposta)
+        except RuntimeError:
+            pass  # a janela foi fechada antes do fim do teste
+
+    def _mostrar_teste(self, tipo, msg):
+        cor = COR_OK if tipo == "ok" else COR_RUIM
+        self.lbl_teste.setStyleSheet(f"color:{cor}; font-size:12px;")
+        self.lbl_teste.setText(msg)
+
+    def salvar(self):
+        try:
+            host, porta, senha = self._ler_obs()
+            fps = float(self.e_fps.text().strip().replace(",", ".") or 60)
+        except ValueError:
+            self.lbl_erro.setText("Porta e FPS precisam ser números.")
+            return
+        if not 1 <= porta <= 65535:
+            self.lbl_erro.setText("Porta inválida (use um número de 1 a 65535).")
+            return
+        if fps <= 0:
+            self.lbl_erro.setText("O FPS precisa ser maior que zero.")
+            return
+        CFG.update({
+            "plataforma": self.seg_plat.valor(),
+            "twitch_canal": limpar_canal_twitch(self.e_canal.text()),
+            "youtube_video_id": limpar_video_youtube(self.e_yt.text()),
+            "obs_host": host,
+            "obs_porta": porta,
+            "obs_senha": senha,
+            "fps_alvo": fps,
+            "preview_ativo": bool(self.sw_prev.isChecked()),
+            "preview_fps": int(self.seg_pfps.valor()),
+            "preview_largura": TAMANHOS[self.seg_ptam.valor()],
+        })
+        validar_config(CFG)
+        salvou = salvar_config()
+        self.app.aplicar_config()
+        if not salvou:
+            self.lbl_erro.setText("Aplicado, mas não deu para gravar o config.json. Vale só até fechar.")
+            return
+        self.close()
+
+
+# ------------------------------ JANELA PRINCIPAL ------------------------------
+class Painel(QMainWindow):
     def __init__(self):
-        ctk.set_appearance_mode("dark")
-        aplicar_tema_natal()
         super().__init__()
-        self.title(f"Painel da Live {VERSAO}")
+        self.setWindowTitle(f"Painel da Live {VERSAO}")
         self.janela_cfg = None
         self._ultimo_n = 0
-        self._img_ref = None
         self._tem_quadro = False
-        self._placeholder = {}
+        self._balao_visivel = False
+
+        raiz = QWidget()
+        raiz.setObjectName("raiz")
+        self.setCentralWidget(raiz)
+        geral = QHBoxLayout(raiz)
+        geral.setContentsMargins(0, 0, 0, 0)
+        geral.setSpacing(0)
 
         # ===== coluna da esquerda: métricas + chat =====
-        self.esq = ctk.CTkFrame(self, fg_color="transparent", width=LARGURA_PAINEL)
-        self.esq.pack(side="left", fill="both", expand=True)
-        esq = self.esq
+        esq = QWidget()
+        esq.setMinimumWidth(LARGURA_PAINEL)
+        col = QVBoxLayout(esq)
+        col.setContentsMargins(10, 12, 10, 8)
+        col.setSpacing(6)
+        geral.addWidget(esq, 1)
 
-        EnfeiteNatal(esq).pack(fill="x", padx=10, pady=(6, 0))
+        titulo = rotulo("P A I N E L   D A   L I V E", 14, True, "#e6e6ee", Qt.AlignCenter)
+        col.addWidget(titulo)
+        col.addWidget(LinhaNeon())
 
         # balão de atualização: só aparece quando existe versão nova
-        self.balao = ctk.CTkButton(
-            esq, height=46, corner_radius=22, fg_color=DOURADO, hover_color="#ffd978",
-            text_color="#3a1500", text_color_disabled="#3a1500",
-            font=ctk.CTkFont(size=15, weight="bold"), command=self.atualizar_agora)
+        self.balao = BotaoNeon("", cheio=True, pulsar=True, altura=50)
+        self.balao.setMinimumHeight(0)
+        self.balao.setMaximumHeight(0)
+        self.balao.setFont(QFont(self.balao.font().family(), 11))
+        self.balao.setCursor(Qt.PointingHandCursor)
+        self.balao.clicked.connect(self.atualizar_agora)
+        self.balao.hide()
+        col.addWidget(self.balao)
 
-        topo = ctk.CTkFrame(esq, fg_color="transparent")
-        self.topo = topo
-        topo.pack(fill="x", padx=10, pady=(10, 4))
-        self.lbl_geral = ctk.CTkLabel(
-            topo, text="OFFLINE", font=ctk.CTkFont(size=22, weight="bold"),
-            fg_color=COR_NEUTRA, corner_radius=8, height=44,
-        )
-        self.lbl_geral.pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(topo, text="⚙ Configurações", width=130, height=44,
-                      command=self.abrir_config).pack(side="left", padx=(8, 0))
+        linha = QHBoxLayout()
+        linha.setSpacing(4)
+        self.pilula = PilulaStatus()
+        linha.addWidget(self.pilula, 1)
+        self.bt_config = BotaoNeon("⚙ Configurações", altura=54)
+        self.bt_config.clicked.connect(self.abrir_config)
+        linha.addWidget(self.bt_config)
+        col.addLayout(linha)
 
-        self.lbl_detalhe = ctk.CTkLabel(esq, text="", text_color=COR_NEUTRA)
-        self.lbl_detalhe.pack(pady=(0, 6))
+        self.lbl_detalhe = rotulo("", 12, False, TEXTO_SUAVE, Qt.AlignCenter, True)
+        col.addWidget(self.lbl_detalhe)
 
-        grade = ctk.CTkFrame(esq, fg_color="transparent")
-        grade.pack(fill="x", padx=6)
-        grade.columnconfigure((0, 1, 2), weight=1)
+        grade = QGridLayout()
+        grade.setSpacing(2)
         self.cartoes = {}
         nomes = [
             ("bitrate", "Bitrate"), ("fps", "FPS"), ("perdidos", "Perdidos (30 s)"),
             ("congest", "Congestão"), ("cpu", "CPU OBS"), ("tempo", "Tempo no ar"),
         ]
         for i, (chave, nome) in enumerate(nomes):
-            quadro = ctk.CTkFrame(grade, corner_radius=8)
-            quadro.grid(row=i // 3, column=i % 3, padx=4, pady=4, sticky="nsew")
-            ctk.CTkLabel(quadro, text=nome, font=ctk.CTkFont(size=11),
-                         text_color=COR_NEUTRA).pack(pady=(6, 0))
-            valor = ctk.CTkLabel(quadro, text="--", font=ctk.CTkFont(size=18, weight="bold"))
-            valor.pack(pady=(0, 6))
+            quadro = Cartao(raio=16, margens=(10, 12, 10, 12), espaco=2)
+            quadro.corpo.addWidget(rotulo(nome, 12, False, TEXTO_SUAVE, Qt.AlignCenter))
+            valor = Valor()
+            quadro.corpo.addWidget(valor)
+            grade.addWidget(quadro, i // 3, i % 3)
             self.cartoes[chave] = valor
+        for c in range(3):
+            grade.setColumnStretch(c, 1)
+        col.addLayout(grade)
 
-        barra_chat = ctk.CTkFrame(esq, fg_color="transparent")
-        barra_chat.pack(fill="x", padx=10, pady=(10, 0))
-        # botões primeiro, para continuarem visíveis em janela estreita
-        ctk.CTkButton(barra_chat, text="A+", width=44, font=ctk.CTkFont(size=18, weight="bold"),
-                      command=lambda: self.mudar_fonte(2)).pack(side="right")
-        ctk.CTkButton(barra_chat, text="A−", width=44, font=ctk.CTkFont(size=14, weight="bold"),
-                      command=lambda: self.mudar_fonte(-2)).pack(side="right", padx=(0, 6))
-        self.lbl_chat = ctk.CTkLabel(barra_chat, text="Chat", anchor="w",
-                                     font=ctk.CTkFont(size=13, weight="bold"))
-        self.lbl_chat.pack(side="left", fill="x", expand=True, padx=2)
-        self.fonte_chat = ctk.CTkFont(size=CFG["fonte_chat"])
-        self.chat = ctk.CTkTextbox(esq, wrap="word", font=self.fonte_chat)
-        self.chat.pack(fill="both", expand=True, padx=10, pady=(2, 6))
-        self.chat.tag_config("pergunta", foreground=COR_AVISO)
-        self.chat.configure(state="disabled")
+        # chat
+        self.cartao_chat = Cartao(raio=18, margens=(14, 12, 14, 14), espaco=8)
+        topo_chat = QHBoxLayout()
+        topo_chat.setSpacing(6)
+        topo_chat.addWidget(rotulo("💬  Chat ao vivo", 13, True, "#e6e6ee"))
+        self.lbl_chat = rotulo("", 11, False, TEXTO_SUAVE)
+        self.lbl_chat.setTextFormat(Qt.RichText)
+        topo_chat.addWidget(self.lbl_chat, 1)
+        bt_menos = BotaoNeon("A−", altura=36)
+        bt_mais = BotaoNeon("A+", altura=36)
+        bt_menos.setFixedWidth(54)
+        bt_mais.setFixedWidth(54)
+        bt_menos.clicked.connect(lambda: self.mudar_fonte(-2))
+        bt_mais.clicked.connect(lambda: self.mudar_fonte(2))
+        topo_chat.addWidget(bt_menos)
+        topo_chat.addWidget(bt_mais)
+        self.cartao_chat.corpo.addLayout(topo_chat)
+        self.chat = QTextEdit()
+        self.chat.setReadOnly(True)
+        self.chat.setFrameShape(QFrame.NoFrame)
+        self.chat.document().setMaximumBlockCount(int(CFG["max_linhas_chat"]))
+        self.cartao_chat.corpo.addWidget(self.chat, 1)
+        col.addWidget(self.cartao_chat, 1)
+        self.aplicar_fonte()
 
-        rodape = ctk.CTkFrame(esq, fg_color="transparent")
-        rodape.pack(pady=(0, 10))
-        self.var_top = ctk.BooleanVar(value=False)
-        ctk.CTkSwitch(rodape, text="Sempre no topo", variable=self.var_top,
-                      command=lambda: self.attributes("-topmost", self.var_top.get())
-                      ).pack(side="left", padx=8)
-        self.var_prev = ctk.BooleanVar(value=bool(CFG["preview_ativo"]))
-        ctk.CTkSwitch(rodape, text="Mostrar prévia", variable=self.var_prev,
-                      command=self.alternar_previa).pack(side="left", padx=8)
+        rodape = QHBoxLayout()
+        rodape.addStretch(1)
+        self.sw_topo = Interruptor("Sempre no topo")
+        self.sw_topo.toggled.connect(self.alternar_topo)
+        self.sw_prev = Interruptor("Mostrar prévia", bool(CFG["preview_ativo"]))
+        self.sw_prev.toggled.connect(self.alternar_previa)
+        rodape.addWidget(self.sw_topo)
+        rodape.addSpacing(18)
+        rodape.addWidget(self.sw_prev)
+        rodape.addStretch(1)
+        col.addLayout(rodape)
 
         # ===== coluna da direita: prévia da live =====
-        self.dir = ctk.CTkFrame(self, corner_radius=10)
-        ctk.CTkLabel(self.dir, text="Prévia da live (OBS)", anchor="w",
-                     font=ctk.CTkFont(size=13, weight="bold")).pack(fill="x", padx=12, pady=(12, 6))
-        self.lbl_img = ctk.CTkLabel(self.dir, text="")
-        self.lbl_img.pack(padx=10)
-        self.lbl_info = ctk.CTkLabel(self.dir, text="", anchor="w", justify="left", wraplength=300)
-        self.lbl_info.pack(fill="x", padx=12, pady=(8, 0))
-        ctk.CTkLabel(
-            self.dir, anchor="w", justify="left", text_color=COR_NEUTRA, wraplength=300,
-            text="Imagem reduzida, só para conferir. Vem direto do OBS: sem som e sem o "
-                 "atraso que os espectadores veem.",
-        ).pack(fill="x", padx=12, pady=(6, 12))
+        self.dir_wrap = QWidget()
+        envolt = QVBoxLayout(self.dir_wrap)
+        envolt.setContentsMargins(0, 12, 12, 8)
+        self.dir = Cartao(raio=18, margens=(18, 16, 18, 16), espaco=8)
+        self.dir.corpo.addWidget(rotulo("🎥  Prévia da live (OBS)", 13, True, "#e6e6ee"))
+        self.previa_w = Previa()
+        self.dir.corpo.addWidget(self.previa_w, 0, Qt.AlignHCenter)
+        self.lbl_info = rotulo("", 12, False, TEXTO_SUAVE, quebrar=True)
+        self.dir.corpo.addWidget(self.lbl_info)
+        self.dir.corpo.addWidget(rotulo(
+            "Imagem reduzida, só para conferir. Vem direto do OBS: sem som e sem o "
+            "atraso que os espectadores veem.", 11, False, TEXTO_SUAVE, quebrar=True))
+        self.dir.corpo.addStretch(1)
+        envolt.addWidget(self.dir)
+        geral.addWidget(self.dir_wrap)
 
+        self.resize(LARGURA_PAINEL, ALTURA_JANELA)
         self.ajustar_janela()
+
+        # tarefas que se repetem
+        for intervalo, funcao in ((1000, self.atualizar_status), (200, self.atualizar_previa),
+                                  (200, self.drenar_chat)):
+            t = QTimer(self)
+            t.timeout.connect(funcao)
+            t.start(intervalo)
         self.atualizar_status()
-        self.atualizar_previa()
-        self.drenar_chat()
 
         # Primeira vez (nada configurado): abre as configurações sozinho
         precisa = (not limpar_canal_twitch(CFG["twitch_canal"])
                    and not limpar_video_youtube(CFG["youtube_video_id"]))
         if precisa:
-            self.after(400, self.abrir_config)
+            QTimer.singleShot(400, self.abrir_config)
 
-    # -- atualização
+    # -- atualização do programa
+    def iniciar_vigia_atualizacao(self):
+        t = QTimer(self)
+        t.timeout.connect(self.verificar_atualizacao)
+        t.start(1000)
+
     def verificar_atualizacao(self):
         info = atualizacao["nova"]
-        if info is not None and not self.balao.winfo_manager():
-            self.balao.configure(text=f"🎁 Nova versão {info['versao']}! Clique para atualizar")
-            self.balao.pack(fill="x", padx=10, pady=(6, 0), before=self.topo)
-        self.after(1000, self.verificar_atualizacao)
+        if info is not None and not self._balao_visivel:
+            self._balao_visivel = True
+            self.balao.setText(f"🎁  Nova versão {info['versao']}! Clique para atualizar")
+            self.balao.show()
+            a = QPropertyAnimation(self.balao, b"maximumHeight", self)
+            a.setStartValue(0)
+            a.setEndValue(50)
+            a.setDuration(450)
+            a.setEasingCurve(QEasingCurve.OutBack)
+            a.start()
+            self._anim_balao = a
 
     def atualizar_agora(self):
-        self.balao.configure(text="Baixando atualização, aguarde...", state="disabled")
+        self.balao.setText("Baixando atualização, aguarde...")
+        self.balao.setEnabled(False)
         atualizacao["status"] = ""
         threading.Thread(target=baixar_atualizacao, args=(atualizacao["nova"],), daemon=True).start()
-        self.after(500, self.acompanhar_atualizacao)
+        QTimer.singleShot(500, self.acompanhar_atualizacao)
 
     def acompanhar_atualizacao(self):
         if atualizacao["pronta"]:
@@ -913,97 +1418,101 @@ class Painel(ctk.CTk):
             try:
                 subprocess.Popen([sys.executable], env=ambiente, close_fds=True)
             except Exception:
-                messagebox.showinfo("Atualizado", "Abra o programa novamente.")
-            self.destroy()
+                QMessageBox.information(self, "Atualizado", "Abra o programa novamente.")
+            QApplication.quit()
         elif atualizacao["status"]:
-            messagebox.showerror("Não foi possível atualizar", atualizacao["status"])
-            self.balao.configure(text="🎁 Tentar atualizar de novo", state="normal")
+            QMessageBox.warning(self, "Não foi possível atualizar", atualizacao["status"])
+            self.balao.setText("🎁  Tentar atualizar de novo")
+            self.balao.setEnabled(True)
         else:
-            self.after(500, self.acompanhar_atualizacao)
+            QTimer.singleShot(500, self.acompanhar_atualizacao)
 
     # -- janela / prévia
-    def largura_previa(self):
-        return int(CFG["preview_largura"])
-
     def ajustar_janela(self):
         if CFG.get("preview_ativo", True):
-            lp = self.largura_previa()
-            self.dir.configure(width=lp + 24)
-            self.dir.pack(side="left", fill="y", padx=(0, 10), pady=10)
-            self.dir.pack_propagate(False)
-            largura = LARGURA_PAINEL + lp + 44
-            self.wraplength_info(lp)
+            lp = int(CFG["preview_largura"])
+            self.dir.setFixedWidth(lp + 46)
+            self.dir_wrap.setFixedWidth(lp + 46 + 12)
+            self.previa_w.ajustar(*dimensoes_previa(previa.get("aspect") or 16 / 9))
+            self.lbl_info.setFixedWidth(lp)
+            self.dir_wrap.show()
+            largura = LARGURA_PAINEL + lp + 58
         else:
-            self.dir.pack_forget()
+            self.dir_wrap.hide()
             largura = LARGURA_PAINEL
-        self.geometry(f"{largura}x{ALTURA_JANELA}")
-        self.minsize(largura, 560)
+        self.setMinimumSize(largura, 600)
+        self.resize(largura, max(self.height(), 600))
 
-    def wraplength_info(self, lp):
-        self.lbl_info.configure(wraplength=lp - 10)
-
-    def alternar_previa(self):
-        CFG["preview_ativo"] = bool(self.var_prev.get())
+    def alternar_previa(self, ligado):
+        CFG["preview_ativo"] = bool(ligado)
         salvar_config()
         self._tem_quadro = False
-        self._img_ref = None
         previa.update(img=None, erro="", t=0.0)
+        self.previa_w.definir(None, "Aguardando imagem do OBS...")
         self.ajustar_janela()
+        if ligado:  # a prévia aparece suavemente
+            efeito = QGraphicsOpacityEffect(self.dir)
+            self.dir.setGraphicsEffect(efeito)
+            a = QPropertyAnimation(efeito, b"opacity", self)
+            a.setStartValue(0.0)
+            a.setEndValue(1.0)
+            a.setDuration(350)
+            a.finished.connect(lambda: self.dir.setGraphicsEffect(None))
+            a.start()
+            self._anim_previa = a
 
-    def quadro_vazio(self):
-        larg, alt = dimensoes_previa(previa.get("aspect") or 16 / 9)
-        chave = (larg, alt)
-        if chave not in self._placeholder and Image is not None:
-            img = Image.new("RGB", (larg, alt), "#1d1e21")
-            self._placeholder[chave] = ctk.CTkImage(light_image=img, dark_image=img, size=(larg, alt))
-        return self._placeholder.get(chave)
+    def alternar_topo(self, ligado):
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, bool(ligado))
+        self.show()  # mudar a opção esconde a janela; mostra de novo
+        barra_escura(self)
 
     def atualizar_previa(self):
         try:
             self._previa_corpo()
         except Exception:
             pass
-        self.after(200, self.atualizar_previa)
 
     def _previa_corpo(self):
-        if CFG.get("preview_ativo", True):
-            p = previa
-            agora = time.time()
-            idade = (agora - p["t"]) if p["t"] else None
+        if not CFG.get("preview_ativo", True):
+            return
+        p = previa
+        self.previa_w.ajustar(*dimensoes_previa(p.get("aspect") or 16 / 9))
+        idade = (time.time() - p["t"]) if p["t"] else None
 
-            if p["erro"] or p["img"] is None or (idade is not None and idade > 5):
-                # sem imagem válida: mostra um quadro escuro e explica o motivo
-                if self._tem_quadro or self._img_ref is None:
-                    vazio = self.quadro_vazio()
-                    if vazio is not None:
-                        self._img_ref = vazio
-                        self.lbl_img.configure(image=vazio)
-                    self._tem_quadro = False
-                if p["erro"]:
-                    self.lbl_info.configure(text=f"Sem imagem: {p['erro']}", text_color=COR_RUIM)
-                elif p["img"] is None:
-                    self.lbl_info.configure(text="Aguardando imagem do OBS...", text_color=COR_NEUTRA)
-                else:
-                    self.lbl_info.configure(text="A imagem parou de atualizar.", text_color=COR_AVISO)
+        if p["erro"] or p["img"] is None or (idade is not None and idade > 5):
+            # sem imagem válida: mostra um quadro escuro e explica o motivo
+            if self._tem_quadro or self.previa_w.img is not None:
+                self.previa_w.definir(None, "Aguardando imagem do OBS...")
+                self._tem_quadro = False
+            if p["erro"]:
+                self.lbl_info.setText(f"Sem imagem: {p['erro']}")
+                self.lbl_info.setStyleSheet(f"color:{COR_RUIM}; font-size:12px;")
+            elif p["img"] is None:
+                self.lbl_info.setText("Aguardando imagem do OBS...")
+                self.lbl_info.setStyleSheet(f"color:{TEXTO_SUAVE}; font-size:12px;")
             else:
-                if p["n"] != self._ultimo_n or not self._tem_quadro:
-                    img = p["img"]
-                    ci = ctk.CTkImage(light_image=img, dark_image=img, size=(img.width, img.height))
-                    self._img_ref = ci
-                    self.lbl_img.configure(image=ci)
-                    self._ultimo_n = p["n"]
-                    self._tem_quadro = True
-                self.lbl_info.configure(
-                    text=f"Cena: {p['cena']}  •  {int(CFG['preview_fps'])} img/s",
-                    text_color=COR_NEUTRA,
-                )
+                self.lbl_info.setText("A imagem parou de atualizar.")
+                self.lbl_info.setStyleSheet(f"color:{COR_AVISO}; font-size:12px;")
+        else:
+            if p["n"] != self._ultimo_n or not self._tem_quadro:
+                self.previa_w.definir(p["img"])
+                self._ultimo_n = p["n"]
+                self._tem_quadro = True
+            self.lbl_info.setText(f"Cena: {p['cena']}  •  {int(CFG['preview_fps'])} img/s")
+            self.lbl_info.setStyleSheet(f"color:{TEXTO_SUAVE}; font-size:12px;")
 
     # -- configurações
     def abrir_config(self):
-        if self.janela_cfg is not None and self.janela_cfg.winfo_exists():
-            self.janela_cfg.focus()
-            return
+        if self.janela_cfg is not None:
+            try:
+                self.janela_cfg.raise_()
+                self.janela_cfg.activateWindow()
+                return
+            except RuntimeError:
+                self.janela_cfg = None  # a janela já foi fechada
         self.janela_cfg = Configuracoes(self)
+        self.janela_cfg.show()
+        barra_escura(self.janela_cfg)
 
     def aplicar_config(self):
         # limpa o chat antigo e reinicia a conexão com os novos dados
@@ -1012,27 +1521,24 @@ class Painel(ctk.CTk):
                 chat_fila.get_nowait()
         except queue.Empty:
             pass
-        self.chat.configure(state="normal")
-        self.chat.delete("1.0", "end")
-        self.chat.configure(state="disabled")
+        self.chat.clear()
+        self.chat.document().setMaximumBlockCount(int(CFG["max_linhas_chat"]))
         iniciar_chat()
-        self.var_prev.set(bool(CFG["preview_ativo"]))
+        self.sw_prev.definir(bool(CFG["preview_ativo"]))
         self._tem_quadro = False
-        self._img_ref = None
-        self._placeholder.clear()
         previa.update(img=None, erro="", t=0.0)
+        self.previa_w.definir(None, "Aguardando imagem do OBS...")
         self.ajustar_janela()
 
-    # -- helpers
+    # -- status
     def definir(self, chave, texto, cor):
-        self.cartoes[chave].configure(text=texto, text_color=cor)
+        self.cartoes[chave].definir(texto, cor)
 
     def atualizar_status(self):
         try:
             self._status_corpo()
         except Exception:
             pass
-        self.after(1000, self.atualizar_status)
 
     def _status_corpo(self):
         e = estado
@@ -1040,8 +1546,8 @@ class Painel(ctk.CTk):
         fps_alvo = float(CFG["fps_alvo"] or 60)
 
         if not e["obs_conectado"]:
-            self.lbl_geral.configure(text="OBS DESCONECTADO", fg_color=COR_RUIM)
-            self.lbl_detalhe.configure(text="Abra o OBS. Precisa de ajuda? Clique em ⚙ Configurações.")
+            self.pilula.definir("OBS DESCONECTADO", COR_RUIM)
+            self.lbl_detalhe.setText("Abra o OBS. Precisa de ajuda? Clique em ⚙ Configurações.")
             for k in self.cartoes:
                 self.definir(k, "--", COR_NEUTRA)
         else:
@@ -1084,34 +1590,44 @@ class Painel(ctk.CTk):
                          COR_NEUTRA if not transmitindo else "white")
 
             if e["reconectando"]:
-                self.lbl_geral.configure(text="RECONECTANDO...", fg_color=COR_RUIM)
+                self.pilula.definir("RECONECTANDO...", COR_RUIM)
             elif not transmitindo:
-                self.lbl_geral.configure(text="OFFLINE (OBS ok)", fg_color=COR_NEUTRA)
+                self.pilula.definir("OFFLINE (OBS ok)", COR_NEUTRA)
             elif problemas:
-                self.lbl_geral.configure(text="ATENÇÃO",
-                                         fg_color=COR_AVISO if len(problemas) == 1 else COR_RUIM)
+                self.pilula.definir("ATENÇÃO", COR_AVISO if len(problemas) == 1 else COR_RUIM)
             else:
-                self.lbl_geral.configure(text="AO VIVO - TUDO OK", fg_color=COR_OK)
-            self.lbl_detalhe.configure(text=" | ".join(problemas))
+                self.pilula.definir("AO VIVO - TUDO OK", COR_OK, vivo=True)
+            self.lbl_detalhe.setText(" | ".join(problemas))
 
         plat = str(CFG["plataforma"]).lower()
-        self.lbl_chat.configure(text=f"Chat ({plat}: {e['chat_status']})")
+        status = e["chat_status"]
+        if status == "conectado":
+            cor_ponto = COR_OK
+        elif "conectando" in status:
+            cor_ponto = COR_AVISO
+        else:
+            cor_ponto = COR_RUIM
+        self.lbl_chat.setText(f'<span style="color:{cor_ponto};">●</span>  {plat}: {html.escape(status)}')
+
+    # -- chat
+    def aplicar_fonte(self):
+        px = round(CFG["fonte_chat"] * 1.2)
+        fonte = QFont(self.chat.font())
+        fonte.setPixelSize(px)
+        self.chat.document().setDefaultFont(fonte)
 
     def mudar_fonte(self, passo):
         CFG["fonte_chat"] = max(12, min(40, CFG["fonte_chat"] + passo))
-        self.fonte_chat.configure(size=CFG["fonte_chat"])
-        self.chat.see("end")
-        try:
-            salvar_config()
-        except OSError:
-            pass  # pasta sem permissão: vale só até fechar
+        self.aplicar_fonte()
+        barra = self.chat.verticalScrollBar()
+        barra.setValue(barra.maximum())
+        salvar_config()  # se a pasta for protegida, vale só até fechar
 
     def drenar_chat(self):
         try:
             self._chat_corpo()
         except Exception:
             pass
-        self.after(200, self.drenar_chat)
 
     def _chat_corpo(self):
         novas = []
@@ -1120,38 +1636,44 @@ class Painel(ctk.CTk):
                 novas.append(chat_fila.get_nowait())
         except queue.Empty:
             pass
-
-        if novas:
-            limite = int(CFG["max_linhas_chat"])
-            self.chat.configure(state="normal")
-            for usuario, texto, cor in novas:
-                tag_user = f"u_{cor}" if cor else "u_padrao"
-                self.chat.tag_config(tag_user, foreground=clarear_cor(cor))
-                self.chat.insert("end", f"{usuario}: ", tag_user)
-                self.chat.insert("end", texto + "\n", "pergunta" if "?" in texto else ())
-            linhas = int(self.chat.index("end-1c").split(".")[0])
-            if linhas > limite:
-                self.chat.delete("1.0", f"{linhas - limite}.0")
-            self.chat.configure(state="disabled")
-            self.chat.see("end")
+        if not novas:
+            return
+        barra = self.chat.verticalScrollBar()
+        no_fim = barra.value() >= barra.maximum() - 6  # só rola se já estava embaixo
+        for usuario, texto, cor in novas:
+            cor_msg = COR_AVISO if "?" in texto else TEXTO
+            self.chat.append(
+                f'<p style="margin:0 0 5px 0;"><span style="color:{clarear_cor(cor)}; '
+                f'font-weight:600;">{html.escape(usuario)}:</span> '
+                f'<span style="color:{cor_msg};">{html.escape(texto)}</span></p>')
+        if no_fim:
+            barra.setValue(barra.maximum())
 
 
 def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(QSS)
+
     threading.Thread(target=thread_obs, daemon=True).start()
     threading.Thread(target=thread_previa, daemon=True).start()
     iniciar_chat()
 
-    app = Painel()
+    janela = Painel()
+    janela.show()
+    barra_escura(janela)
     if getattr(sys, "frozen", False):  # só o .exe se atualiza sozinho
         threading.Thread(target=limpar_versao_antiga, daemon=True).start()
         threading.Thread(target=vigiar_atualizacao, daemon=True).start()
-        app.after(1000, app.verificar_atualizacao)
-    try:
-        app.mainloop()
-    finally:
+        janela.iniciar_vigia_atualizacao()
+
+    def finalizar():
         parar.set()
         if chat_evt is not None:
             chat_evt.set()
+
+    app.aboutToQuit.connect(finalizar)
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
