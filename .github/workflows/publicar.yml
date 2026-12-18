@@ -4,7 +4,6 @@ on:
   push:
     paths:
       - painel_live.py
-      - .github/workflows/publicar.yml
   workflow_dispatch:
 
 permissions:
@@ -18,8 +17,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - run: python -m pip install customtkinter obsws-python websocket-client pillow pytchat pyinstaller
-      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PainelLive --collect-all customtkinter painel_live.py
+      - run: python -m pip install PySide6 obsws-python websocket-client pytchat pyinstaller
+      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PainelLive --exclude-module tkinter painel_live.py
       - shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
