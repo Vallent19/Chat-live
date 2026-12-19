@@ -19,6 +19,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import queue
 import random
@@ -28,21 +29,27 @@ import sys
 import threading
 import time
 import urllib.request
+from array import array
 from collections import deque
 
 from PySide6.QtCore import (QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer,
                             QVariantAnimation, Signal)
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter,
                            QPainterPath, QPen)
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QComboBox, QDialog, QFrame,
                                QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QTextEdit,
+                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QTextEdit,
                                QVBoxLayout, QWidget)
 
 try:
     import obsws_python as obs
 except ImportError:
     obs = None
+
+try:
+    import sounddevice as sd  # áudio (PortAudio): ouvir o som do OBS pelo cabo virtual
+except Exception:  # sem a biblioteca ou sem o PortAudio
+    sd = None
 
 try:
     import websocket  # pacote websocket-client (já vem com o obsws-python)
@@ -53,7 +60,7 @@ except ImportError:
 logging.getLogger("obsws_python").setLevel(logging.CRITICAL)
 
 # mude este número a cada atualização que quiser publicar (ex.: 1.0.1)
-VERSAO = "1.2.2"
+VERSAO = "2.1.0"
 REPOSITORIO = "Vallent19/Chat-live"
 
 # ------------------------------ CONFIG ------------------------------
@@ -72,6 +79,12 @@ PADRAO = {
     "preview_fps": 2,            # imagens por segundo
     "preview_largura": 480,      # 320 (pequeno), 480 (médio) ou 640 (grande)
     "preview_qualidade": 50,     # qualidade JPEG de 1 a 100
+    # áudio do OBS (ouvido pelo cabo virtual)
+    "audio_ativo": False,
+    "audio_entrada": "",         # vazio = procurar o "CABLE Output" sozinho
+    "audio_saida": "",           # vazio = saída padrão do Windows
+    "audio_volume": 80,
+    "audio_mudo": False,
 }
 
 LARGURA_PAINEL = 460
@@ -108,6 +121,7 @@ NUMEROS = {
     "preview_fps": (int, 1, 30),
     "preview_largura": (int, 160, 1280),
     "preview_qualidade": (int, 1, 100),
+    "audio_volume": (int, 0, 100),
 }
 
 
@@ -119,12 +133,14 @@ def validar_config(cfg):
             cfg[k] = v if mn <= v <= mx else PADRAO[k]
         except Exception:
             cfg[k] = PADRAO[k]
-    for k in ("twitch_canal", "youtube_video_id", "obs_host", "obs_senha"):
+    for k in ("twitch_canal", "youtube_video_id", "obs_host", "obs_senha", "audio_entrada", "audio_saida"):
         cfg[k] = "" if cfg.get(k) is None else str(cfg[k])
     if not cfg["obs_host"].strip():
         cfg["obs_host"] = PADRAO["obs_host"]
     cfg["plataforma"] = "youtube" if str(cfg.get("plataforma")).lower() == "youtube" else "twitch"
     cfg["preview_ativo"] = bool(cfg.get("preview_ativo", True))
+    cfg["audio_ativo"] = bool(cfg.get("audio_ativo", False))
+    cfg["audio_mudo"] = bool(cfg.get("audio_mudo", False))
     return cfg
 
 
@@ -581,6 +597,264 @@ def limpar_versao_antiga():
 
 
 
+# ------------------------------ ÁUDIO DO OBS ------------------------------
+# O OBS não envia som para outros programas. O caminho é: o OBS "monitora" as fontes
+# escolhidas para um cabo de áudio virtual (VB-Cable) e este painel escuta o outro
+# lado do cabo, tocando nos seus fones/caixas com volume e mudo próprios.
+def atualizar_lista_audio():
+    """Pede ao PortAudio que releia os dispositivos (só quando não há áudio aberto)."""
+    if sd is None:
+        return
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
+
+
+def api_audio():
+    """Número da API de áudio preferida (WASAPI no Windows)."""
+    try:
+        for i, a in enumerate(sd.query_hostapis()):
+            if "WASAPI" in a["name"].upper():
+                return i
+    except Exception:
+        pass
+    return None
+
+
+def listar_dispositivos():
+    """Devolve (entradas, saídas): listas de (índice, nome), sem repetições."""
+    entradas, saidas = [], []
+    if sd is None:
+        return entradas, saidas
+    try:
+        api = api_audio()
+        for i, d in enumerate(sd.query_devices()):
+            if api is not None and d["hostapi"] != api:
+                continue
+            nome = d["name"]
+            if d["max_input_channels"] > 0 and nome not in [n for _, n in entradas]:
+                entradas.append((i, nome))
+            if d["max_output_channels"] > 0 and nome not in [n for _, n in saidas]:
+                saidas.append((i, nome))
+    except Exception:
+        pass
+    return entradas, saidas
+
+
+def achar_dispositivo(lista, nome):
+    for i, n in lista:
+        if n == nome:
+            return i
+    return None
+
+
+def e_cabo(nome):
+    n = nome.lower()
+    return "cable" in n or "vb-audio" in n
+
+
+def achar_cabo_entrada(entradas):
+    for i, n in entradas:
+        if "cable" in n.lower() and "output" in n.lower():
+            return i
+    return None
+
+
+def saida_padrao():
+    try:
+        api = api_audio()
+        info = sd.query_hostapis(api if api is not None else sd.default.hostapi)
+        i = info["default_output_device"]
+        if i >= 0:
+            return i
+    except Exception:
+        pass
+    return None
+
+
+def config_wasapi(indice):
+    """No Windows, deixa o sistema converter a taxa de amostragem se for preciso."""
+    try:
+        if sd.query_devices(indice)["hostapi"] == api_audio() and api_audio() is not None:
+            return sd.WasapiSettings(auto_convert=True)
+    except Exception:
+        pass
+    return None
+
+
+def nivel_db(pico):
+    """Transforma o pico (0 a 1) em posição na barra (0 a 1), em escala de decibéis."""
+    if pico <= 0.0005:
+        return 0.0
+    return max(0.0, min(1.0, (20 * math.log10(pico) + 50) / 50))
+
+
+class MotorAudio:
+    """Copia o áudio da entrada (cabo virtual) para a saída escolhida."""
+    PREENCHER = 0.08   # segundos guardados antes de começar a tocar (evita falhas)
+    LIMITE = 0.30      # acima disso descarta o excesso (evita o atraso crescer)
+
+    def __init__(self):
+        self.trava = threading.Lock()
+        self.buf = bytearray()
+        self.entrada = self.saida = None
+        self.volume, self.mudo = 0.8, False
+        self.pico = 0.0
+        self.erro = ""
+        self.ativo = False
+        self.tocando = False
+        self.canais = 2
+        self.bytes_quadro = 4
+        self.min_bytes = self.max_bytes = 0
+
+    def definir_volume(self, pct, mudo):
+        self.volume = max(0, min(100, int(pct))) / 100
+        self.mudo = bool(mudo)
+
+    def iniciar(self, nome_entrada, nome_saida):
+        self.parar()
+        self.erro = ""
+        if sd is None:
+            self.erro = "A biblioteca de áudio não está disponível neste computador."
+            return False
+        atualizar_lista_audio()
+        entradas, saidas = listar_dispositivos()
+        din = achar_dispositivo(entradas, nome_entrada) if nome_entrada else None
+        if din is None:
+            din = achar_cabo_entrada(entradas)
+        if din is None:
+            self.erro = ("Não achei a entrada de áudio. Instale o VB-Cable e escolha o "
+                         "\"CABLE Output\" em Configurações.")
+            return False
+        dout = achar_dispositivo(saidas, nome_saida) if nome_saida else None
+        if dout is None and nome_saida:
+            self.erro = "A saída de áudio escolhida não foi encontrada. Confira em Configurações."
+            return False
+        if dout is None:
+            dout = saida_padrao()
+        if dout is None:
+            self.erro = "Nenhuma saída de áudio encontrada."
+            return False
+        if e_cabo(sd.query_devices(dout)["name"]):
+            self.erro = "A saída não pode ser o cabo virtual (daria eco). Escolha seus fones ou caixas."
+            return False
+        try:
+            info_in, info_out = sd.query_devices(din), sd.query_devices(dout)
+            taxa = int(info_in["default_samplerate"]) or 48000
+            self.canais = max(1, min(2, info_in["max_input_channels"], info_out["max_output_channels"]))
+            self.bytes_quadro = 2 * self.canais
+            self.min_bytes = int(taxa * self.PREENCHER) * self.bytes_quadro
+            self.max_bytes = int(taxa * self.LIMITE) * self.bytes_quadro
+            base = dict(samplerate=taxa, channels=self.canais, dtype="int16", latency="low")
+            self.entrada = sd.RawInputStream(device=din, callback=self._ao_entrar,
+                                             extra_settings=config_wasapi(din), **base)
+            self.saida = sd.RawOutputStream(device=dout, callback=self._ao_sair,
+                                            extra_settings=config_wasapi(dout), **base)
+            self.entrada.start()
+            self.saida.start()
+        except Exception as e:
+            self.parar()
+            self.erro = f"Não foi possível abrir o áudio: {str(e)[:80]}"
+            return False
+        self.ativo = True
+        return True
+
+    def parar(self):
+        self.ativo = False
+        for fluxo in (self.entrada, self.saida):
+            if fluxo is not None:
+                try:
+                    fluxo.stop()
+                    fluxo.close()
+                except Exception:
+                    pass
+        self.entrada = self.saida = None
+        with self.trava:
+            self.buf.clear()
+        self.tocando = False
+        self.pico = 0.0
+
+    def vivo(self):
+        try:
+            return bool(self.ativo and self.entrada.active and self.saida.active)
+        except Exception:
+            return False
+
+    def ler_pico(self):
+        p, self.pico = self.pico, 0.0
+        return p
+
+    def _ao_entrar(self, indata, frames, tempo, status):
+        dados = bytes(indata)
+        a = array("h")
+        a.frombytes(dados)
+        if a:
+            self.pico = max(self.pico, max(max(a), -min(a)) / 32768)
+        with self.trava:
+            self.buf += dados
+            excesso = len(self.buf) - self.max_bytes
+            if excesso > 0:
+                del self.buf[:excesso - excesso % self.bytes_quadro]
+
+    def _ao_sair(self, outdata, frames, tempo, status):
+        n = frames * self.bytes_quadro
+        pedaco = None
+        with self.trava:
+            if not self.tocando and len(self.buf) >= self.min_bytes:
+                self.tocando = True
+            if self.tocando:
+                if len(self.buf) >= n:
+                    pedaco = bytes(self.buf[:n])
+                    del self.buf[:n]
+                else:
+                    self.tocando = False  # faltou áudio: espera encher de novo
+        ganho = 0.0 if self.mudo else self.volume ** 2
+        if pedaco is None or ganho <= 0:
+            outdata[:] = bytes(n)
+            return
+        if ganho < 0.999:
+            a = array("h")
+            a.frombytes(pedaco)
+            pedaco = array("h", [int(x * ganho) for x in a]).tobytes()
+        outdata[:] = pedaco
+
+
+motor_audio = MotorAudio()
+
+
+def tocar_teste(nome_saida):
+    """Toca dois 'plins' na saída escolhida. Devolve (ok, mensagem)."""
+    if sd is None:
+        return False, "A biblioteca de áudio não está disponível."
+    try:
+        atualizar_lista_audio()
+        _, saidas = listar_dispositivos()
+        idx = achar_dispositivo(saidas, nome_saida) if nome_saida else saida_padrao()
+        if idx is None:
+            return False, "Não achei essa saída de áudio."
+        info = sd.query_devices(idx)
+        if e_cabo(info["name"]):
+            return False, "Escolha seus fones ou caixas, não o cabo virtual."
+        taxa = int(info["default_samplerate"]) or 48000
+        canais = max(1, min(2, info["max_output_channels"]))
+        quadros = []
+        for freq, dur in ((880, 0.18), (1320, 0.30)):
+            n = int(taxa * dur)
+            for i in range(n):
+                envelope = min(1.0, i / 300, (n - i) / (taxa * 0.06))
+                v = int(32767 * 0.35 * envelope * math.sin(2 * math.pi * freq * i / taxa))
+                quadros.extend([v] * canais)
+        with sd.RawOutputStream(samplerate=taxa, channels=canais, dtype="int16", device=idx,
+                                extra_settings=config_wasapi(idx)) as fluxo:
+            fluxo.write(array("h", quadros).tobytes())
+            time.sleep(0.25)
+        return True, f"Tocou em: {info['name']}"
+    except Exception as e:
+        return False, f"Não foi possível tocar: {str(e)[:80]}"
+
+
 # ------------------------------ INTERFACE (PySide6) ------------------------------
 # tema "Neon Roxo": grafite com bordas roxas luminosas
 FUNDO, CARTAO, CAIXA = "#17171b", "#24242b", "#1a1a1f"
@@ -596,6 +870,11 @@ QLabel {{ background: transparent; }}
 QLineEdit {{ background: {CAIXA}; border: 2px solid {ROXO_ESC}; border-radius: 14px;
             padding: 8px 14px; selection-background-color: {ROXO_ESC}; }}
 QLineEdit:focus {{ border-color: {ROXO_CLARO}; }}
+QComboBox {{ background: {CAIXA}; border: 2px solid {ROXO_ESC}; border-radius: 14px; padding: 8px 14px; }}
+QComboBox:hover, QComboBox:focus {{ border-color: {ROXO_CLARO}; }}
+QComboBox::drop-down {{ border: none; width: 30px; }}
+QComboBox QAbstractItemView {{ background: {CARTAO}; border: 2px solid {ROXO};
+                              selection-background-color: {ROXO_ESC}; outline: 0; padding: 4px; }}
 QTextEdit {{ background: {CAIXA}; border: none; border-radius: 14px; padding: 8px 10px;
             selection-background-color: {ROXO_ESC}; }}
 QScrollArea {{ background: transparent; border: none; }}
@@ -1015,6 +1294,153 @@ class Segmentado(QWidget):
         return next((k for k, b in self.botoes.items() if b.isChecked()), None)
 
 
+class Deslizante(QWidget):
+    """Controle de volume: barra com brilho e botão que desliza."""
+    mudou = Signal(int)
+
+    def __init__(self, valor=80, parent=None):
+        super().__init__(parent)
+        self.valor = int(valor)
+        self.apagado = False
+        self.hover = 0.0
+        self.setFixedHeight(28)
+        self.setMinimumWidth(80)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def definir(self, valor):
+        self.valor = max(0, min(100, int(valor)))
+        self.update()
+
+    def _por_x(self, x):
+        m = 12
+        v = round((x - m) / max(1, self.width() - 2 * m) * 100)
+        v = max(0, min(100, v))
+        if v != self.valor:
+            self.valor = v
+            self.update()
+            self.mudou.emit(v)
+
+    def enterEvent(self, e):
+        animar(self, "hover", 1.0)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        animar(self, "hover", 0.0, 260)
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._por_x(e.position().x())
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.LeftButton:
+            self._por_x(e.position().x())
+
+    def wheelEvent(self, e):
+        passo = 5 if e.angleDelta().y() > 0 else -5
+        novo = max(0, min(100, self.valor + passo))
+        if novo != self.valor:
+            self.valor = novo
+            self.update()
+            self.mudou.emit(novo)
+
+    def keyPressEvent(self, e):
+        passo = {Qt.Key_Left: -5, Qt.Key_Down: -5, Qt.Key_Right: 5, Qt.Key_Up: 5}.get(e.key())
+        if passo is None:
+            super().keyPressEvent(e)
+            return
+        novo = max(0, min(100, self.valor + passo))
+        if novo != self.valor:
+            self.valor = novo
+            self.update()
+            self.mudou.emit(novo)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        m, h = 12, self.height()
+        trilho = QRectF(m, h / 2 - 3, self.width() - 2 * m, 6)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#3a3a44"))
+        p.drawRoundedRect(trilho, 3, 3)
+        x = m + trilho.width() * self.valor / 100
+        if self.valor > 0:
+            cheio = QRectF(trilho.left(), trilho.top(), x - trilho.left(), trilho.height())
+            g = QLinearGradient(cheio.topLeft(), cheio.topRight())
+            if self.apagado:
+                g.setColorAt(0, QColor("#4a4a55"))
+                g.setColorAt(1, QColor("#5a5a66"))
+            else:
+                g.setColorAt(0, QColor(ROXO_ESC))
+                g.setColorAt(1, QColor(ROXO_CLARO))
+            p.setBrush(QBrush(g))
+            p.drawRoundedRect(cheio, 3, 3)
+        if not self.apagado:
+            for raio, a in ((12, 20 + 40 * self.hover), (9, 45 + 60 * self.hover)):
+                p.setBrush(qcor(ROXO, a))
+                p.drawEllipse(QPointF(x, h / 2), raio, raio)
+        p.setBrush(QColor("#4a4a55") if self.apagado else QColor("#f2f2fa"))
+        p.drawEllipse(QPointF(x, h / 2), 7, 7)
+        if self.hasFocus():
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(qcor("#ffffff", 150), 1.2, Qt.DashLine))
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 10, 10)
+
+
+class Medidor(QWidget):
+    """Barra que sobe e desce com o som que chega do OBS."""
+    SEGMENTOS = 28
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.nivel = 0.0
+        self.setFixedHeight(10)
+
+    def definir(self, novo):
+        if novo > self.nivel:
+            self.nivel = novo
+        else:
+            self.nivel = max(novo, self.nivel - 0.05)  # cai devagar, fica fácil de ver
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        n = self.SEGMENTOS
+        larg = self.width() / n
+        acesos = round(self.nivel * n)
+        p.setPen(Qt.NoPen)
+        for i in range(n):
+            if i < acesos:
+                t = i / n
+                cor = QColor(COR_RUIM) if t > 0.9 else QColor(COR_AVISO) if t > 0.75 \
+                    else misturar(ROXO_ESC, ROXO_CLARO, t / 0.75)
+            else:
+                cor = QColor("#33333b")
+            p.setBrush(cor)
+            p.drawRoundedRect(QRectF(i * larg + 1, 0, larg - 2, self.height()), 2, 2)
+
+
+class Lista(QComboBox):
+    """Lista de escolha com uma setinha roxa à direita."""
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        x, y = self.width() - 24, self.height() / 2
+        seta = QPainterPath()
+        seta.moveTo(x - 5, y - 2.5)
+        seta.lineTo(x + 5, y - 2.5)
+        seta.lineTo(x, y + 3.5)
+        seta.closeSubpath()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(ROXO_CLARO))
+        p.drawPath(seta)
+
+
 class Previa(QWidget):
     """Imagem da live com cantos arredondados."""
 
@@ -1065,6 +1491,7 @@ def barra_escura(janela):
 # ------------------------------ CONFIGURAÇÕES (janela) ------------------------------
 class Configuracoes(QDialog):
     teste_pronto = Signal(str, str)
+    audio_teste_pronto = Signal(bool, str)
 
     def __init__(self, app):
         super().__init__(app)
@@ -1074,6 +1501,7 @@ class Configuracoes(QDialog):
         self.resize(470, 780)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.teste_pronto.connect(self._mostrar_teste)
+        self.audio_teste_pronto.connect(self._mostrar_teste_audio)
 
         raiz = QVBoxLayout(self)
         raiz.setContentsMargins(12, 12, 12, 12)
@@ -1156,6 +1584,50 @@ class Configuracoes(QDialog):
         corpo.addWidget(self.seg_ptam)
         corpo.addWidget(rotulo("Menos atualizações e tamanho menor deixam o OBS mais leve.",
                                12, False, TEXTO_SUAVE, quebrar=True))
+
+        # --- Áudio
+        titulo("Áudio do OBS (alertas)")
+        self.sw_audio = Interruptor("Ouvir o áudio do OBS neste painel", bool(CFG["audio_ativo"]))
+        corpo.addWidget(self.sw_audio)
+        ajuda_a = Cartao(raio=14, margens=(16, 12, 16, 12))
+        ajuda_a.corpo.addWidget(rotulo(
+            "Como configurar (só uma vez):\n\n"
+            "1. Instale o VB-Cable (gratuito, em vb-audio.com/Cable) e reinicie o computador.\n"
+            "2. No OBS: Configurações > Áudio > Avançado > Dispositivo de monitoramento = "
+            "\"CABLE Input\".\n"
+            "3. No OBS: clique com o botão direito numa fonte de áudio (por exemplo, a dos "
+            "alertas) > Propriedades avançadas de áudio > Monitoramento de áudio = "
+            "\"Monitorar e Saída\" (em inglês: Monitor and Output).\n"
+            "4. Abaixo, escolha onde você quer ouvir (fones ou caixas).\n\n"
+            "Cuidado: não use \"Apenas monitorar\", porque isso silencia a fonte na live.\n"
+            "Dica: ative só nas fontes que você não ouve no computador (alertas, navegador). "
+            "Se ativar no jogo, você o ouve em dobro.",
+            12, False, TEXTO, quebrar=True))
+        corpo.addWidget(ajuda_a)
+        entradas, saidas = listar_dispositivos()
+        corpo.addWidget(rotulo("Entrada (de onde vem o som do OBS)", 12, False, TEXTO_SUAVE))
+        self.cb_ent = Lista()
+        self.cb_ent.addItem("Automático (procura o CABLE Output)", "")
+        for _, nome in entradas:
+            self.cb_ent.addItem(nome, nome)
+        self.cb_ent.setCurrentIndex(max(0, self.cb_ent.findData(CFG["audio_entrada"])))
+        corpo.addWidget(self.cb_ent)
+        corpo.addWidget(rotulo("Saída (onde você escuta)", 12, False, TEXTO_SUAVE))
+        self.cb_sai = Lista()
+        self.cb_sai.addItem("Padrão do Windows", "")
+        for _, nome in saidas:
+            self.cb_sai.addItem(nome, nome)
+        self.cb_sai.setCurrentIndex(max(0, self.cb_sai.findData(CFG["audio_saida"])))
+        corpo.addWidget(self.cb_sai)
+        corpo.addSpacing(6)
+        self.bt_som = BotaoNeon("🔔 Tocar som de teste")
+        self.bt_som.clicked.connect(self.testar_som)
+        corpo.addWidget(self.bt_som)
+        self.lbl_som = rotulo("", 12, False, TEXTO_SUAVE, quebrar=True)
+        corpo.addWidget(self.lbl_som)
+        if sd is None:
+            corpo.addWidget(rotulo("A biblioteca de áudio não foi encontrada: reinstale o programa.",
+                                   12, False, COR_AVISO, quebrar=True))
         corpo.addStretch(1)
 
         # --- Rodapé
@@ -1210,6 +1682,23 @@ class Configuracoes(QDialog):
         self.lbl_teste.setStyleSheet(f"color:{cor}; font-size:12px;")
         self.lbl_teste.setText(msg)
 
+    def testar_som(self):
+        self.lbl_som.setStyleSheet(f"color:{TEXTO_SUAVE}; font-size:12px;")
+        self.lbl_som.setText("Tocando...")
+        saida = self.cb_sai.currentData() or ""
+        threading.Thread(target=self._testar_som_fundo, args=(saida,), daemon=True).start()
+
+    def _testar_som_fundo(self, saida):
+        resposta = tocar_teste(saida)
+        try:
+            self.audio_teste_pronto.emit(*resposta)
+        except RuntimeError:
+            pass  # a janela foi fechada antes do fim
+
+    def _mostrar_teste_audio(self, ok, msg):
+        self.lbl_som.setStyleSheet(f"color:{COR_OK if ok else COR_RUIM}; font-size:12px;")
+        self.lbl_som.setText(msg)
+
     def salvar(self):
         try:
             host, porta, senha = self._ler_obs()
@@ -1234,6 +1723,9 @@ class Configuracoes(QDialog):
             "preview_ativo": bool(self.sw_prev.isChecked()),
             "preview_fps": int(self.seg_pfps.valor()),
             "preview_largura": TAMANHOS[self.seg_ptam.valor()],
+            "audio_ativo": bool(self.sw_audio.isChecked()),
+            "audio_entrada": self.cb_ent.currentData() or "",
+            "audio_saida": self.cb_sai.currentData() or "",
         })
         validar_config(CFG)
         salvou = salvar_config()
@@ -1313,6 +1805,48 @@ class Painel(QMainWindow):
             grade.setColumnStretch(c, 1)
         col.addLayout(grade)
 
+        # áudio do OBS
+        self.cartao_audio = Cartao(raio=16, margens=(14, 8, 14, 8), espaco=0)
+        self.pilha_audio = QStackedWidget()
+        pag_off = QWidget()
+        l_off = QHBoxLayout(pag_off)
+        l_off.setContentsMargins(0, 0, 0, 0)
+        l_off.setSpacing(8)
+        self.lbl_audio = rotulo("🔈  Áudio do OBS desligado", 12, False, TEXTO_SUAVE, quebrar=True)
+        l_off.addWidget(self.lbl_audio, 1)
+        bt_audio = BotaoNeon("Configurar", altura=38)
+        bt_audio.clicked.connect(self.abrir_config)
+        l_off.addWidget(bt_audio)
+        pag_on = QWidget()
+        l_on = QHBoxLayout(pag_on)
+        l_on.setContentsMargins(0, 0, 0, 0)
+        l_on.setSpacing(8)
+        self.bt_mudo = BotaoNeon("🔊", altura=40)
+        self.bt_mudo.setFixedWidth(56)
+        self.bt_mudo.setToolTip("Mudo / som")
+        self.bt_mudo.clicked.connect(self.alternar_mudo)
+        centro = QVBoxLayout()
+        centro.setSpacing(2)
+        self.sl_volume = Deslizante(CFG["audio_volume"])
+        self.sl_volume.mudou.connect(self.mudar_volume)
+        self.medidor = Medidor()
+        centro.addWidget(self.sl_volume)
+        centro.addWidget(self.medidor)
+        self.lbl_vol = rotulo("", 12, True, TEXTO, Qt.AlignCenter)
+        self.lbl_vol.setFixedWidth(48)
+        l_on.addWidget(self.bt_mudo)
+        l_on.addLayout(centro, 1)
+        l_on.addWidget(self.lbl_vol)
+        self.pilha_audio.addWidget(pag_off)
+        self.pilha_audio.addWidget(pag_on)
+        self.cartao_audio.corpo.addWidget(self.pilha_audio)
+        col.addWidget(self.cartao_audio)
+        self._audio_tentativa = 0.0
+        self._t_cfg = QTimer(self)  # grava o volume um instante depois de parar de mexer
+        self._t_cfg.setSingleShot(True)
+        self._t_cfg.setInterval(700)
+        self._t_cfg.timeout.connect(salvar_config)
+
         # chat
         self.cartao_chat = Cartao(raio=18, margens=(14, 12, 14, 14), espaco=8)
         topo_chat = QHBoxLayout()
@@ -1372,17 +1906,75 @@ class Painel(QMainWindow):
 
         # tarefas que se repetem
         for intervalo, funcao in ((1000, self.atualizar_status), (200, self.atualizar_previa),
-                                  (200, self.drenar_chat)):
+                                  (200, self.drenar_chat), (40, self.atualizar_audio)):
             t = QTimer(self)
             t.timeout.connect(funcao)
             t.start(intervalo)
         self.atualizar_status()
+        self.iniciar_audio()
 
         # Primeira vez (nada configurado): abre as configurações sozinho
         precisa = (not limpar_canal_twitch(CFG["twitch_canal"])
                    and not limpar_video_youtube(CFG["youtube_video_id"]))
         if precisa:
             QTimer.singleShot(400, self.abrir_config)
+
+    # -- áudio do OBS
+    def _audio_pagina(self, ligado, texto="", cor=TEXTO_SUAVE):
+        self.pilha_audio.setCurrentIndex(1 if ligado else 0)
+        if not ligado:
+            self.lbl_audio.setText(texto)
+            self.lbl_audio.setStyleSheet(f"color:{cor}; font-size:12px;")
+
+    def _aplicar_audio_ui(self):
+        mudo = CFG["audio_mudo"] or CFG["audio_volume"] == 0
+        motor_audio.definir_volume(CFG["audio_volume"], CFG["audio_mudo"])
+        self.bt_mudo.setText("🔇" if mudo else "🔊")
+        self.sl_volume.definir(CFG["audio_volume"])
+        self.sl_volume.apagado = bool(mudo)
+        self.lbl_vol.setText("mudo" if mudo else f"{CFG['audio_volume']}%")
+        self.sl_volume.update()
+
+    def iniciar_audio(self):
+        self._audio_tentativa = time.time()
+        if not CFG["audio_ativo"]:
+            motor_audio.parar()
+            self._audio_pagina(False, "🔈  Áudio do OBS desligado. Ative em Configurações.")
+            return
+        motor_audio.definir_volume(CFG["audio_volume"], CFG["audio_mudo"])
+        if motor_audio.iniciar(CFG["audio_entrada"], CFG["audio_saida"]):
+            self._aplicar_audio_ui()
+            self._audio_pagina(True)
+        else:
+            self._audio_pagina(False, "⚠  " + motor_audio.erro, COR_AVISO)
+
+    def atualizar_audio(self):
+        try:
+            if not CFG["audio_ativo"]:
+                return
+            if motor_audio.ativo:
+                self.medidor.definir(nivel_db(motor_audio.ler_pico()))
+                if not motor_audio.vivo() and time.time() - self._audio_tentativa > 1:
+                    motor_audio.parar()
+                    motor_audio.erro = "O dispositivo de áudio foi desconectado."
+                    self._audio_pagina(False, "⚠  " + motor_audio.erro, COR_AVISO)
+                    self._audio_tentativa = time.time()
+            elif time.time() - self._audio_tentativa > 5:
+                self.iniciar_audio()  # tenta de novo sozinho (cabo ligado depois, fone plugado...)
+        except Exception:
+            pass
+
+    def alternar_mudo(self):
+        CFG["audio_mudo"] = not CFG["audio_mudo"]
+        self._aplicar_audio_ui()
+        self._t_cfg.start()
+
+    def mudar_volume(self, v):
+        CFG["audio_volume"] = int(v)
+        if v > 0:
+            CFG["audio_mudo"] = False  # mexer no volume tira do mudo
+        self._aplicar_audio_ui()
+        self._t_cfg.start()
 
     # -- atualização do programa
     def iniciar_vigia_atualizacao(self):
@@ -1529,6 +2121,7 @@ class Painel(QMainWindow):
         previa.update(img=None, erro="", t=0.0)
         self.previa_w.definir(None, "Aguardando imagem do OBS...")
         self.ajustar_janela()
+        self.iniciar_audio()
 
     # -- status
     def definir(self, chave, texto, cor):
@@ -1668,6 +2261,7 @@ def main():
         janela.iniciar_vigia_atualizacao()
 
     def finalizar():
+        motor_audio.parar()
         parar.set()
         if chat_evt is not None:
             chat_evt.set()
