@@ -24,6 +24,7 @@ import os
 import queue
 import random
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -32,10 +33,10 @@ import urllib.request
 from array import array
 from collections import deque
 
-from PySide6.QtCore import (QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer,
-                            QVariantAnimation, Signal)
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter,
-                           QPainterPath, QPen)
+from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QPointF, QPropertyAnimation,
+                            QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal)
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon, QImage, QLinearGradient, QPainter,
+                           QPainterPath, QPen, QPixmap, QRadialGradient)
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QComboBox, QDialog, QFrame,
                                QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QTextEdit,
@@ -60,7 +61,7 @@ except ImportError:
 logging.getLogger("obsws_python").setLevel(logging.CRITICAL)
 
 # mude este número a cada atualização que quiser publicar (ex.: 1.0.1)
-VERSAO = "2.1.0"
+VERSAO = "2.1.1"
 REPOSITORIO = "Vallent19/Chat-live"
 
 # ------------------------------ CONFIG ------------------------------
@@ -1488,6 +1489,107 @@ def barra_escura(janela):
         pass
 
 
+# ------------------------------ ÍCONE ------------------------------
+# Desenhado pelo próprio programa (nada de arquivo de imagem para carregar):
+# um ponto de "ao vivo" com ondas de transmissão, em neon roxo sobre grafite.
+def desenhar_icone(tam):
+    img = QImage(tam, tam, QImage.Format_ARGB32)
+    img.fill(Qt.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.Antialiasing)
+    s = float(tam)
+    pequeno = tam <= 32
+
+    # fundo: quadrado arredondado grafite com um toque de roxo
+    fundo = QRectF(s * 0.05, s * 0.05, s * 0.90, s * 0.90)
+    g = QLinearGradient(0, fundo.top(), 0, fundo.bottom())
+    g.setColorAt(0, QColor("#2b2145"))
+    g.setColorAt(1, QColor("#121216"))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(g))
+    p.drawRoundedRect(fundo, s * 0.22, s * 0.22)
+
+    # borda neon
+    borda = fundo.adjusted(s * 0.02, s * 0.02, -s * 0.02, -s * 0.02)
+    if not pequeno:
+        for larg, alfa in ((0.07, 28), (0.05, 55)):
+            p.setPen(QPen(qcor(ROXO, alfa), s * larg))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(borda, s * 0.20, s * 0.20)
+    gb = QLinearGradient(borda.topLeft(), borda.bottomRight())
+    gb.setColorAt(0, QColor(ROXO_CLARO))
+    gb.setColorAt(1, QColor(ROXO_ESC))
+    p.setPen(QPen(QBrush(gb), s * (0.07 if pequeno else 0.04)))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(borda, s * 0.20, s * 0.20)
+
+    # ondas de transmissão (dos dois lados)
+    centro = QPointF(s * 0.5, s * 0.5)
+    ondas = ((0.24, 1.0),) if pequeno else ((0.22, 1.0), (0.33, 0.8))
+    larg_onda = s * (0.10 if pequeno else 0.058)
+    for raio, forca in ondas:
+        r = QRectF(centro.x() - s * raio, centro.y() - s * raio, s * raio * 2, s * raio * 2)
+        for inicio in (145.0, -35.0):
+            caminho = QPainterPath()
+            caminho.arcMoveTo(r, inicio)
+            caminho.arcTo(r, inicio, 70.0)
+            if not pequeno:
+                p.setPen(QPen(qcor(ROXO, 50 * forca), larg_onda * 2.2, Qt.SolidLine, Qt.RoundCap))
+                p.drawPath(caminho)
+            p.setPen(QPen(qcor(ROXO_CLARO, 255 * forca), larg_onda, Qt.SolidLine, Qt.RoundCap))
+            p.drawPath(caminho)
+
+    # ponto central ("ao vivo")
+    raio_ponto = s * (0.14 if pequeno else 0.125)
+    if not pequeno:
+        brilho = QRadialGradient(centro, s * 0.26)
+        brilho.setColorAt(0, qcor(ROXO, 120))
+        brilho.setColorAt(1, qcor(ROXO, 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(brilho))
+        p.drawEllipse(centro, s * 0.26, s * 0.26)
+    gp = QRadialGradient(QPointF(centro.x() - raio_ponto * 0.3, centro.y() - raio_ponto * 0.35), raio_ponto * 1.4)
+    gp.setColorAt(0, QColor("#ffffff"))
+    gp.setColorAt(0.35, QColor(ROXO_CLARO))
+    gp.setColorAt(1, QColor(ROXO))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(gp))
+    p.drawEllipse(centro, raio_ponto, raio_ponto)
+    p.end()
+    return img
+
+
+TAMANHOS_ICONE = (16, 24, 32, 48, 64, 128, 256)
+
+
+def icone_app():
+    icone = QIcon()
+    for t in TAMANHOS_ICONE:
+        icone.addPixmap(QPixmap.fromImage(desenhar_icone(t)))
+    return icone
+
+
+def salvar_ico(caminho):
+    """Grava um .ico com vários tamanhos (usado ao gerar o .exe)."""
+    pngs = []
+    for t in TAMANHOS_ICONE:
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.WriteOnly)
+        desenhar_icone(t).save(buf, "PNG")
+        buf.close()
+        pngs.append((t, bytes(ba)))
+    cabecalho = struct.pack("<HHH", 0, 1, len(pngs))
+    entradas, dados = b"", b""
+    inicio = 6 + 16 * len(pngs)
+    for t, png in pngs:
+        lado = 0 if t >= 256 else t
+        entradas += struct.pack("<BBBBHHII", lado, lado, 0, 0, 1, 32, len(png), inicio + len(dados))
+        dados += png
+    with open(caminho, "wb") as f:
+        f.write(cabecalho + entradas + dados)
+
+
 # ------------------------------ CONFIGURAÇÕES (janela) ------------------------------
 class Configuracoes(QDialog):
     teste_pronto = Signal(str, str)
@@ -2244,7 +2346,20 @@ class Painel(QMainWindow):
 
 
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "--gerar-icone":  # usado só ao montar o .exe
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        QApplication(sys.argv[:1])
+        salvar_ico(sys.argv[2])
+        return
+
+    if sys.platform == "win32":  # faz o ícone aparecer certo na barra de tarefas
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PainelLive.App")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    app.setWindowIcon(icone_app())
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)
 
