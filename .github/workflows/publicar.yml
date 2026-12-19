@@ -18,7 +18,12 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m pip install PySide6 obsws-python websocket-client pytchat sounddevice pyinstaller
-      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PainelLive --exclude-module tkinter painel_live.py
+      - shell: bash
+        run: |
+          python painel_live.py --gerar-icone icone.ico || echo "Nao foi possivel gerar o icone; seguindo sem ele."
+          ICONE=""
+          if [ -f icone.ico ]; then ICONE="--icon icone.ico"; fi
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name PainelLive --exclude-module tkinter $ICONE painel_live.py
       - shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
