@@ -29,7 +29,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 from array import array
 from collections import deque
 
@@ -61,7 +64,7 @@ except ImportError:
 logging.getLogger("obsws_python").setLevel(logging.CRITICAL)
 
 # mude este número a cada atualização que quiser publicar (ex.: 1.0.1)
-VERSAO = "2.1.1"
+VERSAO = "2.2.0"
 REPOSITORIO = "Vallent19/Chat-live"
 
 # ------------------------------ CONFIG ------------------------------
@@ -86,10 +89,15 @@ PADRAO = {
     "audio_saida": "",           # vazio = saída padrão do Windows
     "audio_volume": 80,
     "audio_mudo": False,
+    # login com a Twitch (espectadores e seguidores)
+    "twitch_client_id": "",
+    "twitch_token": "",
+    "twitch_refresh": "",
+    "twitch_login": "",
 }
 
 LARGURA_PAINEL = 460
-ALTURA_JANELA = 740
+ALTURA_JANELA = 860
 
 
 def pasta_programa():
@@ -134,7 +142,8 @@ def validar_config(cfg):
             cfg[k] = v if mn <= v <= mx else PADRAO[k]
         except Exception:
             cfg[k] = PADRAO[k]
-    for k in ("twitch_canal", "youtube_video_id", "obs_host", "obs_senha", "audio_entrada", "audio_saida"):
+    for k in ("twitch_canal", "youtube_video_id", "obs_host", "obs_senha", "audio_entrada", "audio_saida",
+              "twitch_client_id", "twitch_token", "twitch_refresh", "twitch_login"):
         cfg[k] = "" if cfg.get(k) is None else str(cfg[k])
     if not cfg["obs_host"].strip():
         cfg["obs_host"] = PADRAO["obs_host"]
@@ -174,6 +183,7 @@ COR_RUIM = "#e74c3c"
 COR_NEUTRA = "#95a5a6"
 
 chat_fila = queue.Queue()
+eventos_fila = queue.Queue()  # subs, presentes, raids e bits vindos do chat
 estado = {
     "obs_conectado": False,
     "obs_erro": "",
@@ -388,6 +398,75 @@ def parse_tags(bruto):
     return tags
 
 
+PLANOS = {"Prime": "Prime", "1000": "Nível 1", "2000": "Nível 2", "3000": "Nível 3"}
+
+
+def montar_evento(tags, comando, mensagem=""):
+    """Transforma uma linha do chat da Twitch em um evento da live (ou None)."""
+    usuario = tags.get("display-name") or tags.get("login") or "Alguém"
+    if comando == "PRIVMSG":
+        try:
+            bits = int(tags.get("bits") or 0)
+        except ValueError:
+            bits = 0
+        if bits > 0:
+            return {"tipo": "bits", "usuario": usuario, "n": bits, "texto": mensagem, "t": time.time()}
+        return None
+    if comando != "USERNOTICE":
+        return None
+    tipo = tags.get("msg-id", "")
+    plano = PLANOS.get(tags.get("msg-param-sub-plan", ""), "")
+    base = {"usuario": usuario, "plano": plano, "texto": mensagem, "t": time.time()}
+    if tipo == "sub":
+        return dict(base, tipo="sub")
+    if tipo == "resub":
+        meses = tags.get("msg-param-cumulative-months") or tags.get("msg-param-months") or ""
+        return dict(base, tipo="resub", n=int(meses) if str(meses).isdigit() else 0)
+    if tipo in ("subgift", "anonsubgift"):
+        if tags.get("msg-param-community-gift-id"):
+            return None  # faz parte de um presente em massa: já vem resumido em outro aviso
+        anonimo = tipo == "anonsubgift" or tags.get("login") == "ananonymousgifter"
+        return dict(base, tipo="subgift", usuario="Anônimo" if anonimo else usuario,
+                    destino=tags.get("msg-param-recipient-display-name") or "alguém")
+    if tipo in ("submysterygift", "anonsubmysterygift"):
+        n = tags.get("msg-param-mass-gift-count") or "1"
+        anonimo = tipo == "anonsubmysterygift" or tags.get("login") == "ananonymousgifter"
+        return dict(base, tipo="massa", usuario="Anônimo" if anonimo else usuario,
+                    n=int(n) if str(n).isdigit() else 1)
+    if tipo == "raid":
+        n = tags.get("msg-param-viewerCount") or "0"
+        return dict(base, tipo="raid", usuario=tags.get("msg-param-displayName") or usuario,
+                    n=int(n) if str(n).isdigit() else 0)
+    return None
+
+
+def descrever_evento(ev):
+    """Devolve (ícone, frase, cor) para mostrar no painel."""
+    u, n, t = ev["usuario"], ev.get("n", 0), ev["tipo"]
+    plano = f" ({ev['plano']})" if ev.get("plano") else ""
+    if t == "sub":
+        return "🎉", f"{u} se inscreveu{plano}", "#c58bff"
+    if t == "resub":
+        meses = f" - {n} meses" if n else ""
+        return "🔁", f"{u} renovou a inscrição{meses}", "#c58bff"
+    if t == "subgift":
+        return "🎁", f"{u} presenteou {ev.get('destino', 'alguém')} com uma inscrição", "#ff8fd1"
+    if t == "massa":
+        return "🎁", f"{u} presenteou {n} inscrições", "#ff8fd1"
+    if t == "raid":
+        return "🚀", f"{u} chegou com uma raid de {n} pessoas", "#f1c40f"
+    if t == "bits":
+        return "💎", f"{u} enviou {n} bits", "#4dd2ff"
+    return "✨", u, TEXTO_CLARO_EVENTO
+
+
+TEXTO_CLARO_EVENTO = "#ececf4"
+
+
+def fmt_num(n):
+    return f"{int(n):,}".replace(",", ".")
+
+
 def thread_chat_twitch(evt, canal):
     """Lê o chat pela porta 443 (WebSocket seguro), que raramente é bloqueada."""
     def status(txt):
@@ -407,7 +486,7 @@ def thread_chat_twitch(evt, canal):
             ws.settimeout(2)
             nick = f"justinfan{random.randint(10000, 99999)}"  # leitura anônima
             for linha in (
-                "CAP REQ :twitch.tv/tags",
+                "CAP REQ :twitch.tv/tags twitch.tv/commands",
                 "PASS SCHMOOPIIE",
                 f"NICK {nick}",
                 f"JOIN #{canal}",
@@ -444,6 +523,13 @@ def thread_chat_twitch(evt, canal):
                         usuario = tags.get("display-name") or partes[0].split("!", 1)[0].lstrip(":")
                         if not evt.is_set():
                             chat_fila.put((usuario, partes[3][1:], tags.get("color") or ""))
+                            ev = montar_evento(tags, "PRIVMSG", partes[3][1:])
+                            if ev:
+                                eventos_fila.put(ev)
+                    elif len(partes) >= 3 and partes[1] == "USERNOTICE":
+                        ev = montar_evento(tags, "USERNOTICE", partes[3][1:] if len(partes) == 4 else "")
+                        if ev and not evt.is_set():
+                            eventos_fila.put(ev)
         except Exception as e:
             erro = str(e)[:40] or type(e).__name__
             status(f"reconectando... ({erro})")
@@ -516,6 +602,165 @@ def nome_tamanho(largura):
 def nome_fps(fps):
     return min(("1", "2", "5"), key=lambda k: abs(int(k) - float(fps)))
 
+
+
+# ------------------------------ TWITCH: ESPECTADORES E SEGUIDORES ------------------------------
+# A Twitch só entrega esses números a quem se identifica. O painel usa o "código de
+# dispositivo": você autoriza no navegador, sem digitar senha aqui. Dá só permissão de
+# LEITURA dos seguidores, e a conta precisa ser a dona do canal (ou moderadora dele).
+ESCOPO_TWITCH = "moderator:read:followers"
+URL_TOKEN_TWITCH = "https://id.twitch.tv/oauth2/token"
+api_acordar = threading.Event()
+estado_twitch = {}
+
+
+def zerar_estado_twitch(canal=""):
+    estado_twitch.clear()
+    estado_twitch.update(canal=canal, status="", ao_vivo=False, espectadores=None, pico=0,
+                         seguidores=None, seguidores_inicio=None, seguidores_erro="",
+                         titulo="", jogo="")
+
+
+zerar_estado_twitch()
+
+
+def http_json(url, dados=None, cabecalhos=None, timeout=15):
+    """Faz o pedido e devolve (código HTTP, JSON). Erros de HTTP não viram exceção."""
+    corpo = urllib.parse.urlencode(dados).encode() if dados is not None else None
+    req = urllib.request.Request(url, data=corpo, headers=cabecalhos or {"User-Agent": "PainelLive"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:
+            return e.code, {}
+
+
+def twitch_iniciar_login(client_id):
+    c, j = http_json("https://id.twitch.tv/oauth2/device",
+                     {"client_id": client_id, "scopes": ESCOPO_TWITCH})
+    if c != 200 or "device_code" not in j:
+        raise RuntimeError(str(j.get("message") or f"erro {c}") +
+                           ". Confira o Client ID e se o tipo do aplicativo é Public.")
+    return j
+
+
+def twitch_esperar_login(client_id, info, cancelar):
+    """Espera você autorizar no navegador. Devolve os tokens ou levanta erro."""
+    fim = time.time() + int(info.get("expires_in", 1800))
+    intervalo = max(3, int(info.get("interval", 5)))
+    while time.time() < fim and not cancelar.is_set():
+        cancelar.wait(intervalo)
+        if cancelar.is_set():
+            break
+        c, j = http_json(URL_TOKEN_TWITCH, {
+            "client_id": client_id, "scopes": ESCOPO_TWITCH, "device_code": info["device_code"],
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+        if c == 200 and "access_token" in j:
+            return j
+        msg = str(j.get("message", ""))
+        if "pending" in msg:
+            continue
+        if "slow" in msg:
+            intervalo += 5
+            continue
+        raise RuntimeError(msg or f"erro {c}")
+    raise RuntimeError("O código expirou ou o login foi cancelado.")
+
+
+def twitch_renovar_token():
+    """Troca o token vencido por um novo (o token de renovação só vale uma vez)."""
+    if not CFG["twitch_refresh"] or not CFG["twitch_client_id"]:
+        return False
+    c, j = http_json(URL_TOKEN_TWITCH, {"client_id": CFG["twitch_client_id"],
+                                        "grant_type": "refresh_token",
+                                        "refresh_token": CFG["twitch_refresh"]})
+    if c == 200 and "access_token" in j:
+        CFG["twitch_token"] = j["access_token"]
+        CFG["twitch_refresh"] = j.get("refresh_token", CFG["twitch_refresh"])
+        salvar_config()
+        return True
+    return False
+
+
+def twitch_get(caminho, params=None):
+    url = "https://api.twitch.tv/helix/" + caminho
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    for tentativa in (1, 2):
+        c, j = http_json(url, cabecalhos={"Authorization": "Bearer " + CFG["twitch_token"],
+                                          "Client-Id": CFG["twitch_client_id"]})
+        if c == 401 and tentativa == 1 and twitch_renovar_token():
+            continue
+        return c, j
+    return c, j
+
+
+def twitch_quem_sou():
+    c, j = twitch_get("users")
+    dados = j.get("data") or []
+    return dados[0].get("login", "") if c == 200 and dados else ""
+
+
+def ciclo_api_twitch(ctx):
+    """Uma rodada de consultas: espectadores (sempre) e seguidores (a cada 60 s)."""
+    canal = limpar_canal_twitch(CFG["twitch_canal"]) if str(CFG["plataforma"]).lower() == "twitch" else ""
+    if canal != ctx.get("canal"):
+        ctx.clear()
+        ctx["canal"] = canal
+        zerar_estado_twitch(canal)
+    e = estado_twitch
+    if not canal or not CFG["twitch_client_id"] or not CFG["twitch_token"]:
+        e["status"] = ""
+        return
+    c, j = twitch_get("streams", {"user_login": canal})
+    if c == 200:
+        dados = j.get("data") or []
+        if dados:
+            d = dados[0]
+            if not e["ao_vivo"]:
+                e["pico"] = 0  # começou uma live nova
+            n = int(d.get("viewer_count", 0))
+            e.update(ao_vivo=True, espectadores=n, titulo=d.get("title", ""), jogo=d.get("game_name", ""))
+            e["pico"] = max(e["pico"], n)
+        else:
+            e.update(ao_vivo=False, espectadores=None)
+        e["status"] = "conectado"
+    elif c == 401:
+        e["status"] = "login_expirou"
+        return
+    else:
+        e["status"] = f"erro {c}"
+        return
+    if time.time() - ctx.get("t_seg", 0) >= 60:
+        ctx["t_seg"] = time.time()
+        if "id" not in ctx:
+            c, j = twitch_get("users", {"login": canal})
+            dados = j.get("data") or []
+            if c == 200 and dados:
+                ctx["id"] = dados[0]["id"]
+        if "id" in ctx:
+            c, j = twitch_get("channels/followers", {"broadcaster_id": ctx["id"], "first": 1})
+            if c == 200 and "total" in j:
+                total = int(j["total"])
+                e["seguidores"], e["seguidores_erro"] = total, ""
+                if e["seguidores_inicio"] is None:
+                    e["seguidores_inicio"] = total
+            elif c in (401, 403):
+                e["seguidores_erro"] = "permissao"
+
+
+def thread_api_twitch():
+    ctx = {}
+    while not parar.is_set():
+        try:
+            ciclo_api_twitch(ctx)
+        except Exception as ex:
+            estado_twitch["status"] = "erro: " + str(ex)[:40]
+        api_acordar.wait(20)
+        api_acordar.clear()
 
 
 # ------------------------------ ATUALIZAÇÃO ------------------------------
@@ -1148,6 +1393,19 @@ class Cartao(QFrame):
         p.drawRoundedRect(r, self.raio, self.raio)
 
 
+class CartaoClicavel(Cartao):
+    clicado = Signal()
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicado.emit()
+        super().mousePressEvent(e)
+
+
 class PilulaStatus(QWidget):
     """Faixa de status: muda de cor com suavidade e pulsa quando está ao vivo."""
 
@@ -1594,6 +1852,8 @@ def salvar_ico(caminho):
 class Configuracoes(QDialog):
     teste_pronto = Signal(str, str)
     audio_teste_pronto = Signal(bool, str)
+    login_codigo = Signal(str, str)
+    login_resultado = Signal(bool, str)
 
     def __init__(self, app):
         super().__init__(app)
@@ -1604,6 +1864,9 @@ class Configuracoes(QDialog):
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.teste_pronto.connect(self._mostrar_teste)
         self.audio_teste_pronto.connect(self._mostrar_teste_audio)
+        self.login_codigo.connect(self._mostrar_codigo)
+        self.login_resultado.connect(self._fim_login)
+        self._cancelar_login = threading.Event()
 
         raiz = QVBoxLayout(self)
         raiz.setContentsMargins(12, 12, 12, 12)
@@ -1639,6 +1902,36 @@ class Configuracoes(QDialog):
         corpo.addWidget(self.seg_plat)
         self.e_canal = campo("Canal da Twitch (nome ou link)", CFG["twitch_canal"], "ex: meucanal")
         self.e_yt = campo("Live do YouTube (ID ou link)", CFG["youtube_video_id"], "ex: dQw4w9WgXcQ")
+
+        # --- Twitch (espectadores e seguidores)
+        titulo("Twitch: espectadores e seguidores")
+        ajuda_t = Cartao(raio=14, margens=(16, 12, 16, 12))
+        ajuda_t.corpo.addWidget(rotulo(
+            "A Twitch exige um cadastro gratuito, uma vez só:\n\n"
+            "1. Entre em dev.twitch.tv/console com a sua conta da Twitch (ela pode pedir "
+            "para ativar a verificação em duas etapas).\n"
+            "2. Clique em \"Register Your Application\".\n"
+            "3. Nome: qualquer um (precisa ser único, ex.: PainelLive-SeuNome). "
+            "URL de redirecionamento OAuth: http://localhost:3000. "
+            "Categoria: Application Integration. Tipo de cliente: Public.\n"
+            "4. Clique em Create e depois em Manage. Copie o \"Client ID\" e cole abaixo.\n"
+            "5. Clique em \"Conectar com a Twitch\". O navegador abre: confirme com a conta "
+            "dona do canal (ou moderadora dele).\n\n"
+            "O painel só pede permissão para ler os seguidores. Sem esse login, espectadores "
+            "e seguidores não aparecem, mas os eventos (subs, raids e bits) funcionam.",
+            12, False, TEXTO, quebrar=True))
+        corpo.addWidget(ajuda_t)
+        self.e_cid = campo("Client ID do aplicativo", CFG["twitch_client_id"], "cole aqui")
+        corpo.addSpacing(6)
+        self.bt_conectar = BotaoNeon("🔗 Conectar com a Twitch")
+        self.bt_conectar.clicked.connect(self.conectar_twitch)
+        corpo.addWidget(self.bt_conectar)
+        self.bt_desconectar = BotaoNeon("Desconectar")
+        self.bt_desconectar.clicked.connect(self.desconectar_twitch)
+        corpo.addWidget(self.bt_desconectar)
+        self.lbl_login = rotulo("", 12, False, TEXTO_SUAVE, quebrar=True)
+        corpo.addWidget(self.lbl_login)
+        self._atualizar_login_ui()
 
         # --- OBS
         titulo("OBS (WebSocket)")
@@ -1784,6 +2077,81 @@ class Configuracoes(QDialog):
         self.lbl_teste.setStyleSheet(f"color:{cor}; font-size:12px;")
         self.lbl_teste.setText(msg)
 
+    def _atualizar_login_ui(self):
+        conectado = bool(CFG["twitch_token"] and CFG["twitch_client_id"])
+        self.bt_desconectar.setVisible(conectado)
+        self.bt_conectar.setText("🔗 Reconectar" if conectado else "🔗 Conectar com a Twitch")
+        self.bt_conectar.setEnabled(True)
+        if conectado:
+            quem = f" como {CFG['twitch_login']}" if CFG["twitch_login"] else ""
+            self.lbl_login.setStyleSheet(f"color:{COR_OK}; font-size:12px;")
+            self.lbl_login.setText(f"✅ Conectado{quem}.")
+        else:
+            self.lbl_login.setStyleSheet(f"color:{TEXTO_SUAVE}; font-size:12px;")
+            self.lbl_login.setText("Não conectado.")
+
+    def conectar_twitch(self):
+        cid = self.e_cid.text().strip()
+        if not re.fullmatch(r"[A-Za-z0-9]{20,40}", cid):
+            self.lbl_login.setStyleSheet(f"color:{COR_RUIM}; font-size:12px;")
+            self.lbl_login.setText("Cole o Client ID do seu aplicativo (letras e números, uns 30 caracteres).")
+            return
+        CFG["twitch_client_id"] = cid
+        self._cancelar_login.set()
+        self._cancelar_login = threading.Event()
+        self.bt_conectar.setEnabled(False)
+        self.lbl_login.setStyleSheet(f"color:{TEXTO_SUAVE}; font-size:12px;")
+        self.lbl_login.setText("Pedindo o código à Twitch...")
+        threading.Thread(target=self._login_fundo, args=(cid, self._cancelar_login), daemon=True).start()
+
+    def _login_fundo(self, cid, cancelar):
+        try:
+            info = twitch_iniciar_login(cid)
+            self.login_codigo.emit(info.get("user_code", ""), info.get("verification_uri", ""))
+            tokens = twitch_esperar_login(cid, info, cancelar)
+            CFG["twitch_token"] = tokens["access_token"]
+            CFG["twitch_refresh"] = tokens.get("refresh_token", "")
+            CFG["twitch_login"] = twitch_quem_sou()
+            salvar_config()
+            api_acordar.set()
+            resposta = (True, CFG["twitch_login"])
+        except Exception as e:
+            resposta = (False, str(e)[:140])
+        if not cancelar.is_set():
+            try:
+                self.login_resultado.emit(*resposta)
+            except RuntimeError:
+                pass  # a janela foi fechada
+
+    def _mostrar_codigo(self, codigo, endereco):
+        try:
+            webbrowser.open(endereco)
+        except Exception:
+            pass
+        self.lbl_login.setStyleSheet(f"color:{TEXTO}; font-size:12px;")
+        self.lbl_login.setText("Abri o navegador. Clique em Autorizar na página da Twitch"
+                               + (f" (se pedir um código, digite: {codigo})." if codigo else "."))
+
+    def _fim_login(self, ok, msg):
+        if ok:
+            self._atualizar_login_ui()
+        else:
+            self.bt_conectar.setEnabled(True)
+            self.lbl_login.setStyleSheet(f"color:{COR_RUIM}; font-size:12px;")
+            self.lbl_login.setText("Não deu certo: " + msg)
+
+    def desconectar_twitch(self):
+        self._cancelar_login.set()
+        CFG.update(twitch_token="", twitch_refresh="", twitch_login="")
+        salvar_config()
+        zerar_estado_twitch(estado_twitch.get("canal", ""))
+        api_acordar.set()
+        self._atualizar_login_ui()
+
+    def closeEvent(self, e):
+        self._cancelar_login.set()
+        super().closeEvent(e)
+
     def testar_som(self):
         self.lbl_som.setStyleSheet(f"color:{TEXTO_SUAVE}; font-size:12px;")
         self.lbl_som.setText("Tocando...")
@@ -1825,12 +2193,14 @@ class Configuracoes(QDialog):
             "preview_ativo": bool(self.sw_prev.isChecked()),
             "preview_fps": int(self.seg_pfps.valor()),
             "preview_largura": TAMANHOS[self.seg_ptam.valor()],
+            "twitch_client_id": self.e_cid.text().strip(),
             "audio_ativo": bool(self.sw_audio.isChecked()),
             "audio_entrada": self.cb_ent.currentData() or "",
             "audio_saida": self.cb_sai.currentData() or "",
         })
         validar_config(CFG)
         salvou = salvar_config()
+        api_acordar.set()
         self.app.aplicar_config()
         if not salvou:
             self.lbl_erro.setText("Aplicado, mas não deu para gravar o config.json. Vale só até fechar.")
@@ -1877,6 +2247,16 @@ class Painel(QMainWindow):
         self.balao.hide()
         col.addWidget(self.balao)
 
+        # aviso de evento (sub, raid, bits): aparece uns segundos e some
+        self.aviso = BotaoNeon("", cheio=True, altura=46)
+        self.aviso.setMinimumHeight(0)
+        self.aviso.setMaximumHeight(0)
+        self.aviso.hide()
+        self.aviso.clicked.connect(lambda: self.mostrar_aba(1))
+        col.addWidget(self.aviso)
+        self._avisos = deque()
+        self._aviso_ativo = False
+
         linha = QHBoxLayout()
         linha.setSpacing(4)
         self.pilula = PilulaStatus()
@@ -1903,9 +2283,23 @@ class Painel(QMainWindow):
             quadro.corpo.addWidget(valor)
             grade.addWidget(quadro, i // 3, i % 3)
             self.cartoes[chave] = valor
+        self.cartoes_tw, self.subs_tw = {}, {}
+        for j, (chave, nome) in enumerate((("espect", "👁 Espectadores"), ("segui", "💜 Seguidores"),
+                                           ("evt", "🎉 Eventos"))):
+            quadro = CartaoClicavel(raio=16, margens=(10, 10, 10, 10), espaco=0)
+            quadro.corpo.addWidget(rotulo(nome, 12, False, TEXTO_SUAVE, Qt.AlignCenter))
+            valor = Valor()
+            sub = rotulo("", 11, False, TEXTO_SUAVE, Qt.AlignCenter)
+            quadro.corpo.addWidget(valor)
+            quadro.corpo.addWidget(sub)
+            quadro.clicado.connect(self.clique_cartao_twitch if chave != "evt" else (lambda: self.mostrar_aba(1)))
+            grade.addWidget(quadro, 2, j)
+            self.cartoes_tw[chave], self.subs_tw[chave] = valor, sub
         for c in range(3):
             grade.setColumnStretch(c, 1)
         col.addLayout(grade)
+        self.cont_eventos = {"total": 0, "subs": 0, "bits": 0, "raids": 0}
+        self.nao_lidos = 0
 
         # áudio do OBS
         self.cartao_audio = Cartao(raio=16, margens=(14, 8, 14, 8), espaco=0)
@@ -1949,14 +2343,20 @@ class Painel(QMainWindow):
         self._t_cfg.setInterval(700)
         self._t_cfg.timeout.connect(salvar_config)
 
-        # chat
-        self.cartao_chat = Cartao(raio=18, margens=(14, 12, 14, 14), espaco=8)
+        # chat e eventos (abas)
+        self.cartao_chat = Cartao(raio=18, margens=(14, 12, 14, 14), espaco=6)
         topo_chat = QHBoxLayout()
         topo_chat.setSpacing(6)
-        topo_chat.addWidget(rotulo("💬  Chat ao vivo", 13, True, "#e6e6ee"))
-        self.lbl_chat = rotulo("", 11, False, TEXTO_SUAVE)
-        self.lbl_chat.setTextFormat(Qt.RichText)
-        topo_chat.addWidget(self.lbl_chat, 1)
+        self.bt_aba_chat = BotaoNeon("💬 Chat", altura=36)
+        self.bt_aba_evt = BotaoNeon("🎉 Eventos", altura=36)
+        grupo = QButtonGroup(self)
+        grupo.setExclusive(True)
+        for k, b in enumerate((self.bt_aba_chat, self.bt_aba_evt)):
+            b.setCheckable(True)
+            grupo.addButton(b)
+            b.toggled.connect(lambda marcado, k=k: self.mostrar_aba(k) if marcado else None)
+            topo_chat.addWidget(b)
+        topo_chat.addStretch(1)
         bt_menos = BotaoNeon("A−", altura=36)
         bt_mais = BotaoNeon("A+", altura=36)
         bt_menos.setFixedWidth(54)
@@ -1966,11 +2366,23 @@ class Painel(QMainWindow):
         topo_chat.addWidget(bt_menos)
         topo_chat.addWidget(bt_mais)
         self.cartao_chat.corpo.addLayout(topo_chat)
+        self.lbl_chat = rotulo("", 11, False, TEXTO_SUAVE)
+        self.lbl_chat.setTextFormat(Qt.RichText)
+        self.cartao_chat.corpo.addWidget(self.lbl_chat)
+        self.pilha_chat = QStackedWidget()
         self.chat = QTextEdit()
         self.chat.setReadOnly(True)
         self.chat.setFrameShape(QFrame.NoFrame)
         self.chat.document().setMaximumBlockCount(int(CFG["max_linhas_chat"]))
-        self.cartao_chat.corpo.addWidget(self.chat, 1)
+        self.eventos = QTextEdit()
+        self.eventos.setReadOnly(True)
+        self.eventos.setFrameShape(QFrame.NoFrame)
+        self.eventos.document().setMaximumBlockCount(300)
+        self.eventos.setPlaceholderText("Subs, presentes, raids e bits vão aparecer aqui.")
+        self.pilha_chat.addWidget(self.chat)
+        self.pilha_chat.addWidget(self.eventos)
+        self.cartao_chat.corpo.addWidget(self.pilha_chat, 1)
+        self.bt_aba_chat.setChecked(True)
         col.addWidget(self.cartao_chat, 1)
         self.aplicar_fonte()
 
@@ -2003,7 +2415,8 @@ class Painel(QMainWindow):
         envolt.addWidget(self.dir)
         geral.addWidget(self.dir_wrap)
 
-        self.resize(LARGURA_PAINEL, ALTURA_JANELA)
+        tela = QApplication.primaryScreen().availableGeometry().height()
+        self.resize(LARGURA_PAINEL, max(640, min(ALTURA_JANELA, tela - 40)))
         self.ajustar_janela()
 
         # tarefas que se repetem
@@ -2020,6 +2433,142 @@ class Painel(QMainWindow):
                    and not limpar_video_youtube(CFG["youtube_video_id"]))
         if precisa:
             QTimer.singleShot(400, self.abrir_config)
+
+    # -- eventos da live (subs, raids, bits) e aviso na tela
+    def mostrar_aba(self, i):
+        self.pilha_chat.setCurrentIndex(i)
+        for k, b in enumerate((self.bt_aba_chat, self.bt_aba_evt)):
+            if b.isChecked() != (k == i):
+                b.setChecked(k == i)
+        if i == 1:
+            self.nao_lidos = 0
+            self._texto_aba_eventos()
+            barra = self.eventos.verticalScrollBar()
+            barra.setValue(barra.maximum())
+
+    def _texto_aba_eventos(self):
+        self.bt_aba_evt.setText("🎉 Eventos" + (f" ({self.nao_lidos})" if self.nao_lidos else ""))
+
+    def drenar_eventos(self):
+        try:
+            while True:
+                self._registrar_evento(eventos_fila.get_nowait())
+        except queue.Empty:
+            pass
+        except Exception:
+            pass
+
+    def _registrar_evento(self, ev):
+        icone, frase, cor = descrever_evento(ev)
+        hora = time.strftime("%H:%M", time.localtime(ev.get("t", time.time())))
+        extra = ""
+        if ev.get("texto"):
+            extra = f'<br><span style="color:{TEXTO_SUAVE};"><i>{html.escape(ev["texto"])}</i></span>'
+        barra = self.eventos.verticalScrollBar()
+        no_fim = barra.value() >= barra.maximum() - 6
+        self.eventos.append(
+            f'<p style="margin:0 0 7px 0;">{icone} <span style="color:{cor}; font-weight:600;">'
+            f'{html.escape(frase)}</span> <span style="color:{TEXTO_SUAVE};">· {hora}</span>{extra}</p>')
+        if no_fim:
+            barra.setValue(barra.maximum())
+        c = self.cont_eventos
+        c["total"] += 1
+        t, n = ev["tipo"], ev.get("n", 0)
+        if t in ("sub", "resub", "subgift"):
+            c["subs"] += 1
+        elif t == "massa":
+            c["subs"] += n
+        elif t == "bits":
+            c["bits"] += n
+        elif t == "raid":
+            c["raids"] += 1
+        if self.pilha_chat.currentIndex() != 1:
+            self.nao_lidos += 1
+            self._texto_aba_eventos()
+        self.aviso_evento(f"{icone}  {frase}")
+
+    def aviso_evento(self, texto):
+        self._avisos.append(texto)
+        while len(self._avisos) > 5:
+            self._avisos.popleft()  # em enxurrada, mantém só os mais recentes
+        if not self._aviso_ativo:
+            self._proximo_aviso()
+
+    def _proximo_aviso(self):
+        if not self._avisos:
+            self._aviso_ativo = False
+            a = QPropertyAnimation(self.aviso, b"maximumHeight", self)
+            a.setStartValue(self.aviso.maximumHeight())
+            a.setEndValue(0)
+            a.setDuration(300)
+            a.finished.connect(lambda: None if self._aviso_ativo else self.aviso.hide())
+            a.start()
+            self._anim_aviso = a
+            return
+        self._aviso_ativo = True
+        self.aviso.setText(self._avisos.popleft())
+        if not self.aviso.isVisible() or self.aviso.maximumHeight() < 46:
+            self.aviso.show()
+            a = QPropertyAnimation(self.aviso, b"maximumHeight", self)
+            a.setStartValue(self.aviso.maximumHeight())
+            a.setEndValue(46)
+            a.setDuration(380)
+            a.setEasingCurve(QEasingCurve.OutBack)
+            a.start()
+            self._anim_aviso = a
+        QTimer.singleShot(5500, self._proximo_aviso)
+
+    # -- espectadores e seguidores
+    def clique_cartao_twitch(self):
+        if not (CFG["twitch_token"] and CFG["twitch_client_id"]):
+            self.abrir_config()
+
+    def _twitch_corpo(self):
+        t = estado_twitch
+        tem_login = bool(CFG["twitch_token"] and CFG["twitch_client_id"])
+        esp, seg = self.cartoes_tw["espect"], self.cartoes_tw["segui"]
+        sub_e, sub_s = self.subs_tw["espect"], self.subs_tw["segui"]
+        if str(CFG["plataforma"]).lower() != "twitch":
+            esp.definir("--", COR_NEUTRA); seg.definir("--", COR_NEUTRA)
+            sub_e.setText("só na Twitch"); sub_s.setText("só na Twitch")
+        elif not tem_login:
+            esp.definir("--", COR_NEUTRA); seg.definir("--", COR_NEUTRA)
+            sub_e.setText("clique para conectar"); sub_s.setText("clique para conectar")
+        else:
+            if t["status"] == "login_expirou":
+                esp.definir("--", COR_AVISO)
+                sub_e.setText("reconecte em ⚙")
+            elif t["status"] == "conectado":
+                if t["ao_vivo"]:
+                    esp.definir(fmt_num(t["espectadores"] or 0), "white")
+                    sub_e.setText(f"pico {fmt_num(t['pico'])}")
+                else:
+                    esp.definir("Offline", COR_NEUTRA)
+                    sub_e.setText("")
+            elif t["status"]:
+                esp.definir("--", COR_NEUTRA)
+                sub_e.setText(t["status"][:22])
+            else:
+                esp.definir("--", COR_NEUTRA)
+                sub_e.setText("carregando...")
+            if t["seguidores"] is not None:
+                seg.definir(fmt_num(t["seguidores"]), "white")
+                novos = t["seguidores"] - (t["seguidores_inicio"] or t["seguidores"])
+                sub_s.setText(f"{novos:+d} desde que abriu" if novos else "")
+            elif t["seguidores_erro"]:
+                seg.definir("--", COR_AVISO)
+                sub_s.setText("use a conta do canal")
+            else:
+                seg.definir("--", COR_NEUTRA)
+                sub_s.setText("carregando..." if t["status"] == "conectado" else "")
+        c = self.cont_eventos
+        self.cartoes_tw["evt"].definir(str(c["total"]), "white" if c["total"] else COR_NEUTRA)
+        partes = []
+        if c["subs"]:
+            partes.append(f"{c['subs']} subs")
+        if c["bits"]:
+            partes.append(f"{fmt_num(c['bits'])} bits")
+        self.subs_tw["evt"].setText(" · ".join(partes))
 
     # -- áudio do OBS
     def _audio_pagina(self, ligado, texto="", cor=TEXTO_SUAVE):
@@ -2134,8 +2683,8 @@ class Painel(QMainWindow):
         else:
             self.dir_wrap.hide()
             largura = LARGURA_PAINEL
-        self.setMinimumSize(largura, 600)
-        self.resize(largura, max(self.height(), 600))
+        self.setMinimumSize(largura, 640)
+        self.resize(largura, max(self.height(), 640))
 
     def alternar_previa(self, ligado):
         CFG["preview_ativo"] = bool(ligado)
@@ -2217,6 +2766,15 @@ class Painel(QMainWindow):
             pass
         self.chat.clear()
         self.chat.document().setMaximumBlockCount(int(CFG["max_linhas_chat"]))
+        try:
+            while True:
+                eventos_fila.get_nowait()
+        except queue.Empty:
+            pass
+        self.eventos.clear()
+        self.cont_eventos.update(total=0, subs=0, bits=0, raids=0)
+        self.nao_lidos = 0
+        self._texto_aba_eventos()
         iniciar_chat()
         self.sw_prev.definir(bool(CFG["preview_ativo"]))
         self._tem_quadro = False
@@ -2232,6 +2790,10 @@ class Painel(QMainWindow):
     def atualizar_status(self):
         try:
             self._status_corpo()
+        except Exception:
+            pass
+        try:
+            self._twitch_corpo()
         except Exception:
             pass
 
@@ -2310,12 +2872,14 @@ class Painel(QMainWindow):
         fonte = QFont(self.chat.font())
         fonte.setPixelSize(px)
         self.chat.document().setDefaultFont(fonte)
+        self.eventos.document().setDefaultFont(fonte)
 
     def mudar_fonte(self, passo):
         CFG["fonte_chat"] = max(12, min(40, CFG["fonte_chat"] + passo))
         self.aplicar_fonte()
-        barra = self.chat.verticalScrollBar()
-        barra.setValue(barra.maximum())
+        for caixa in (self.chat, self.eventos):
+            barra = caixa.verticalScrollBar()
+            barra.setValue(barra.maximum())
         salvar_config()  # se a pasta for protegida, vale só até fechar
 
     def drenar_chat(self):
@@ -2323,6 +2887,7 @@ class Painel(QMainWindow):
             self._chat_corpo()
         except Exception:
             pass
+        self.drenar_eventos()
 
     def _chat_corpo(self):
         novas = []
@@ -2365,6 +2930,7 @@ def main():
 
     threading.Thread(target=thread_obs, daemon=True).start()
     threading.Thread(target=thread_previa, daemon=True).start()
+    threading.Thread(target=thread_api_twitch, daemon=True).start()
     iniciar_chat()
 
     janela = Painel()
@@ -2378,6 +2944,7 @@ def main():
     def finalizar():
         motor_audio.parar()
         parar.set()
+        api_acordar.set()
         if chat_evt is not None:
             chat_evt.set()
 
